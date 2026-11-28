@@ -17,6 +17,7 @@ import {
   Lock,
   LogOut,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -24,6 +25,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { ConfirmDialog } from './ConfirmDialog';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { profileService } from '../services/kamusService';
 import {
@@ -538,6 +540,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [passwordMsg, setPasswordMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Reset XP confirmation
+  const [confirmResetXp, setConfirmResetXp] = useState(false);
+  const [resetXpBusy, setResetXpBusy] = useState(false);
+
   const isAuthenticatedUser = Boolean(userProfile && !userProfile.isGuest);
 
   const switchAuthTab = (nextTab: 'login' | 'register' | 'reset') => {
@@ -806,6 +812,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
+  const handleConfirmResetXp = async () => {
+    if (resetXpBusy) return;
+    setResetXpBusy(true);
+    setProfileMsg(null);
+    try {
+      const res = await profileService.resetXp(accessToken);
+      if (res.profile) {
+        onProfileUpdated(res.profile);
+      } else if (userProfile) {
+        onProfileUpdated({ ...userProfile, xp: 0, level: 1 });
+      }
+      setProfileMsg({ type: 'ok', text: 'Nilai XP akun Anda berhasil direset menjadi 0.' });
+      setConfirmResetXp(false);
+    } catch (err) {
+      setProfileMsg({
+        type: 'err',
+        text: (err as Error).message || 'Gagal mereset nilai XP ke 0.',
+      });
+      setConfirmResetXp(false);
+    } finally {
+      setResetXpBusy(false);
+    }
+  };
+
   // Real database totals (zero mock numbers)
   const learnedVocabCount =
     userProfile?.learnedVocabCount ?? userProfile?.completedModules.length ?? 0;
@@ -977,6 +1007,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <Lock className="h-4 w-4" />
                     <span>Ganti Kata Sandi</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetXp(true)}
+                    disabled={resetXpBusy}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs sm:text-sm font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    <span>{resetXpBusy ? 'Mereset XP...' : 'Reset XP ke 0'}</span>
+                  </button>
                   {userProfile.role === 'admin' && (
                     <button
                       type="button"
@@ -997,6 +1036,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </button>
                 </div>
               </div>
+              {profileMsg && !editingProfile && (
+                <p
+                  role={profileMsg.type === 'err' ? 'alert' : 'status'}
+                  className={`rounded-xl border p-3 text-xs font-medium ${
+                    profileMsg.type === 'ok'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-red-200 bg-red-50 text-red-800'
+                  }`}
+                >
+                  {profileMsg.text}
+                </p>
+              )}
             </div>
           ) : (
             <div className="grid gap-8 lg:grid-cols-12">
@@ -1724,6 +1775,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </p>
         )}
       </section>
+
+      <ConfirmDialog
+        open={confirmResetXp}
+        title="Reset XP ke 0?"
+        message="Apakah Anda yakin ingin mengatur ulang nilai XP Anda menjadi 0? Perubahan ini langsung disimpan ke profil Anda."
+        confirmLabel={resetXpBusy ? 'Mereset...' : 'Ya, Reset XP'}
+        cancelLabel="Batal"
+        tone="danger"
+        onCancel={() => {
+          if (!resetXpBusy) setConfirmResetXp(false);
+        }}
+        onConfirm={handleConfirmResetXp}
+      />
     </div>
   );
 };

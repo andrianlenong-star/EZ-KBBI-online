@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   ImagePlus,
   Plus,
+  RotateCcw,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -53,6 +54,7 @@ interface AdminDashboardViewProps {
   initialTab?: AdminTab;
   onDictionaryChanged: () => void;
   onLearningChanged?: () => void;
+  onUsersChanged?: () => void;
 }
 
 interface AnalyticsPayload {
@@ -108,6 +110,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   initialTab,
   onDictionaryChanged,
   onLearningChanged,
+  onUsersChanged,
 }) => {
   const [tab, setTab] = useState<AdminTab>(initialTab || 'analytics');
 
@@ -938,6 +941,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     } catch (err) {
       setErrorMsg((err as Error).message || 'Gagal memperbarui peran pengguna.');
     }
+  };
+
+  const handleResetUserXp = (targetUser: UserProfileState) => {
+    setConfirmAction({
+      title: 'Reset XP Pengguna ke 0?',
+      message: `Nilai XP untuk "${targetUser.displayName}" (${targetUser.xp} XP) akan diatur ulang menjadi 0 dan level menjadi 1.`,
+      confirmLabel: 'Reset XP',
+      onConfirm: async () => {
+        await adminService.resetUserXp(targetUser.id, authHeaders);
+        setAnalytics((prev) =>
+          prev
+            ? {
+                ...prev,
+                users: prev.users.map((u) =>
+                  u.id === targetUser.id ? { ...u, xp: 0, level: 1 } : u
+                ),
+              }
+            : prev
+        );
+        setActionNotice(`XP pengguna "${targetUser.displayName}" berhasil direset ke 0.`);
+        onUsersChanged?.();
+        await loadAdminData();
+      },
+    });
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -3782,7 +3809,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       <th className="py-2 pr-3">Email</th>
                       <th className="py-2 pr-3">Jenjang</th>
                       <th className="py-2 pr-3 text-right">XP</th>
-                      <th className="py-2 text-right">Peran</th>
+                      <th className="py-2 pr-3 text-right">Peran</th>
+                      <th className="py-2 text-right">Aksi</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -3794,7 +3822,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         <td className="py-2.5 pr-3 text-right font-mono text-xs tabular-nums">
                           {u.xp} XP
                         </td>
-                        <td className="py-2.5 text-right">
+                        <td className="py-2.5 pr-3 text-right">
                           <select
                             aria-label={`Ubah peran ${u.displayName}`}
                             value={u.role}
@@ -3810,6 +3838,16 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             <option value="moderator">moderator</option>
                             <option value="admin">admin</option>
                           </select>
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleResetUserXp(u)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>Reset XP</span>
+                          </button>
                         </td>
                       </tr>
                     ))}

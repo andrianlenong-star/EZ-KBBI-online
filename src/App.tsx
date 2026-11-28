@@ -1277,6 +1277,13 @@ export default function App() {
             initialTab={adminInitialTab}
             onDictionaryChanged={loadBootstrapData}
             onLearningChanged={() => setLearningRefreshKey((k) => k + 1)}
+            onUsersChanged={() => {
+              if (supabaseAccessToken) {
+                loadProfile(supabaseAccessToken, null, sessionUserRef.current);
+              } else if (devAdminToken) {
+                loadProfile(null, devAdminToken);
+              }
+            }}
           />
         ) : (
           <div className="rounded-2xl border border-red-200 bg-white p-8 text-center">

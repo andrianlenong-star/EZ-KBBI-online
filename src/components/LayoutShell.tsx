@@ -9,7 +9,6 @@ import {
   Home,
   Library,
   Menu,
-  ShieldCheck,
   Sparkles,
   User,
   X,
@@ -80,31 +79,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           </button>
         );
       })}
-
-      {isAdminAuthorized && (
-        <div className="mt-4 border-t border-slate-200 pt-4">
-          <p className="px-3 pb-2 text-xs font-medium text-slate-500">Administrasi</p>
-          <button
-            type="button"
-            onClick={() => {
-              onNavigate('admin');
-              onAfterClick?.();
-            }}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap ${
-              activeSection === 'admin'
-                ? 'bg-[#0F294A] text-white'
-                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <ShieldCheck
-              className={`h-4 w-4 shrink-0 ${
-                activeSection === 'admin' ? 'text-emerald-300' : 'text-emerald-600'
-              }`}
-            />
-            <span>Dasbor Admin</span>
-          </button>
-        </div>
-      )}
     </nav>
   );
 
@@ -118,9 +92,11 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
             onClick={() => onNavigate('beranda')}
             className="flex items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F294A]"
           >
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0F294A] font-serif text-base font-bold text-white">
-              K
-            </span>
+            <img
+              src="/assets/aistudio/Logo_EduZone_6696d678.png"
+              alt="Logo EduZone KAMUS"
+              className="h-9 w-9 shrink-0 rounded-xl object-cover shadow-xs"
+            />
             <span className="font-serif text-lg font-bold tracking-tight text-[#0F294A] whitespace-nowrap">
               EduZone KAMUS
             </span>
@@ -148,7 +124,14 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           />
           <div className="relative flex w-72 max-w-[85vw] flex-col bg-white shadow-xl">
             <div className="flex h-16 items-center justify-between border-b border-slate-200 px-4">
-              <span className="font-serif text-lg font-bold text-[#0F294A]">EduZone KAMUS</span>
+              <div className="flex items-center gap-2.5">
+                <img
+                  src="/assets/aistudio/Logo_EduZone_6696d678.png"
+                  alt="Logo EduZone KAMUS"
+                  className="h-8 w-8 shrink-0 rounded-lg object-cover"
+                />
+                <span className="font-serif text-lg font-bold text-[#0F294A]">EduZone KAMUS</span>
+              </div>
               <button
                 type="button"
                 aria-label="Tutup menu navigasi"
@@ -177,9 +160,20 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               <Menu className="h-5 w-5" />
             </button>
 
-            <span className="font-serif text-base font-bold text-[#0F294A] whitespace-nowrap lg:hidden">
-              EduZone KAMUS
-            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('beranda')}
+              className="flex items-center gap-2 lg:hidden shrink-0"
+            >
+              <img
+                src="/assets/aistudio/Logo_EduZone_6696d678.png"
+                alt="Logo EduZone KAMUS"
+                className="h-7 w-7 shrink-0 rounded-lg object-cover"
+              />
+              <span className="font-serif text-base font-bold text-[#0F294A] whitespace-nowrap">
+                EduZone KAMUS
+              </span>
+            </button>
 
             {/* Global Quick Dictionary Search */}
             <QuickSearchBox

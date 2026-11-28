@@ -1648,6 +1648,44 @@ export async function updateSupabaseUserProfileFields(
     .catch(() => {});
 }
 
+export async function resetSupabaseUserXp(userId: string): Promise<boolean> {
+  const sb = requireClient();
+  let { data, error } = await sb
+    .from('user_profiles')
+    .update({
+      xp: 0,
+      level: 1,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', userId)
+    .select('id')
+    .maybeSingle();
+
+  if (error && isMissingColumnError(error)) {
+    const retry = await sb
+      .from('user_profiles')
+      .update({ xp: 0, level: 1 })
+      .eq('id', userId)
+      .select('id')
+      .maybeSingle();
+    data = retry.data;
+    error = retry.error;
+    if (error && isMissingColumnError(error)) {
+      const retryMin = await sb
+        .from('user_profiles')
+        .update({ xp: 0 })
+        .eq('id', userId)
+        .select('id')
+        .maybeSingle();
+      data = retryMin.data;
+      error = retryMin.error;
+    }
+  }
+
+  throwIfSupabaseError(error, 'Gagal mereset XP pengguna');
+  return Boolean(data?.id);
+}
+
 export async function uploadSupabaseUserAvatar(
   userId: string,
   buffer: Buffer,

@@ -65,6 +65,7 @@ import {
   createSupabaseWordFull,
   deleteSupabaseSearchHistoryItem,
   deleteSupabaseVocabularyEntry,
+  ensureSupabaseUserProfile,
   fetchFullSupabaseUserProfile,
   fetchSupabaseAdminAnalytics,
   fetchSupabaseAiHistory,
@@ -89,6 +90,7 @@ import {
   recordSupabaseSearchHistory,
   removeSupabaseFavoriteBySlug,
   removeSupabaseVocabularyFavorite,
+  resetSupabaseUserXp,
   saveSupabaseAiConversation,
   saveSupabaseSettings,
   saveSupabaseVocabularyProgress,
@@ -2104,6 +2106,30 @@ async function startServer() {
         user.avatarUrl = avatarValidation.sanitized ?? null;
       }
       res.json({ profile: user });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/profile/reset-xp', async (req, res) => {
+    try {
+      if (isServerSupabaseConfigured) {
+        const authUser = await verifySupabaseUserFromHeader(req.headers.authorization);
+        if (!authUser) {
+          res.status(401).json({ error: 'Silakan masuk untuk mereset XP akun Anda.' });
+          return;
+        }
+        await ensureSupabaseUserProfile(authUser.userId, authUser.email, authUser.displayName);
+        await resetSupabaseUserXp(authUser.userId);
+        const updated = await fetchFullSupabaseUserProfile(authUser.userId, authUser.email, authUser);
+        res.json({ ok: true, profile: updated });
+        return;
+      }
+
+      const user = devUsers['dev-learner'];
+      user.xp = 0;
+      user.level = 1;
+      res.json({ ok: true, profile: user });
     } catch (err) {
       handleApiError(res, err);
     }
@@ -4176,6 +4202,32 @@ CONTOH KALIMAT BUATAN AI
     }
   });
 
+  app.post('/api/admin/users/:id/reset-xp', requireAdmin, async (req, res) => {
+    try {
+      const targetId = req.params.id;
+      if (isServerSupabaseConfigured) {
+        const updated = await resetSupabaseUserXp(targetId);
+        if (!updated) {
+          res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+          return;
+        }
+        res.json({ ok: true, xp: 0, level: 1 });
+        return;
+      }
+
+      const targetUser = Object.values(devUsers).find((u) => u.id === targetId);
+      if (!targetUser) {
+        res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+        return;
+      }
+      targetUser.xp = 0;
+      targetUser.level = 1;
+      res.json({ ok: true, user: targetUser });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
   // Settings
   app.put('/api/admin/settings', requireAdmin, async (req, res) => {
     try {
@@ -4350,19 +4402,12 @@ CONTOH KALIMAT BUATAN AI
   // --------------------------------------------------------------------------
   // SEO ENDPOINTS (robots.txt & sitemap.xml)
   // --------------------------------------------------------------------------
-  app.get('/robots.txt', (req, res) => {
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+  app.get('/robots.txt', (_req, res) => {
     res.type('text/plain').send(
       [
         'User-agent: *',
         'Allow: /',
-        'Allow: /kamus/',
         'Disallow: /admin',
-        'Disallow: /profil',
-        'Disallow: /favorit',
-        'Disallow: /kamus-ai',
-        'Disallow: /api/',
-        `Sitemap: ${baseUrl.replace(/\/$/, '')}/sitemap.xml`,
       ].join('\n')
     );
   });

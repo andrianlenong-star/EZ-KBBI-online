@@ -432,6 +432,12 @@ export const profileService = {
       body: payload,
       headers: buildAuthHeaders(accessToken),
     }),
+
+  resetXp: (accessToken?: string | null) =>
+    apiRequest<{ ok: boolean; profile: UserProfileState }>('/api/profile/reset-xp', {
+      method: 'POST',
+      headers: buildAuthHeaders(accessToken),
+    }),
 };
 
 export const adminService = {
@@ -655,6 +661,15 @@ export const adminService = {
       body: { role },
       headers: authHeaders,
     }),
+
+  resetUserXp: (userId: string, authHeaders: Record<string, string>) =>
+    apiRequest<{ ok: boolean; xp?: number; level?: number }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/reset-xp`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+      }
+    ),
 
   saveSettings: (
     payload: { aiDailyLimit: number; allowPublicWordSuggestions: boolean },
