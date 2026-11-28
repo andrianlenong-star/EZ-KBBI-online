@@ -3,10 +3,16 @@ import type {
   AppSettingsState,
   DictionaryEntry,
   DictionarySearchItem,
-} from '../../src/types/kamus';
-import { SEED_CATEGORIES } from '../../src/data/seedDictionary';
-import { DictionaryService } from './dictionaryService';
-import { KamusDaringProvider, resolveDictionaryApiBaseUrl } from './dictionaryProvider';
+} from '../../src/types/kamus.js';
+import { SEED_CATEGORIES } from '../../src/data/seedDictionary.js';
+import { DictionaryService } from './dictionaryService.js';
+import { KamusDaringProvider, resolveDictionaryApiBaseUrl } from './dictionaryProvider.js';
+import {
+  entryToSearchItem,
+  generateDictionaryFallbackWithGemini,
+  lookupWordInSupabase,
+  searchWordsInSupabase,
+} from './dictionaryFallback.js';
 
 export interface VercelLikeRequest extends IncomingMessage {
   query?: Record<string, string | string[] | undefined>;
@@ -16,6 +22,12 @@ export interface VercelLikeResponse extends ServerResponse {
   status?: (code: number) => VercelLikeResponse;
   json?: (body: unknown) => void;
   send?: (body: unknown) => void;
+}
+
+export interface DictionaryFallbackDeps {
+  searchSupabaseFn?: typeof searchWordsInSupabase;
+  lookupSupabaseFn?: typeof lookupWordInSupabase;
+  geminiFallbackFn?: typeof generateDictionaryFallbackWithGemini;
 }
 
 const CURATED_FEATURED_SLUGS = [
@@ -177,10 +189,159 @@ function resolveSegments(
     .filter(Boolean);
 }
 
+async function resolveSearchWithFallback(
+  dictionaryService: DictionaryService,
+  q: string,
+  limit: number,
+  fallbackDeps?: DictionaryFallbackDeps
+) {
+  const searchSupabaseFn = fallbackDeps?.searchSupabaseFn || searchWordsInSupabase;
+  const geminiFallbackFn = fallbackDeps?.geminiFallbackFn || generateDictionaryFallbackWithGemini;
+
+  const searchOutcome = await dictionaryService.searchWords(q, {
+    limit,
+    settings: DEFAULT_VERCEL_SETTINGS,
+  });
+
+  if (searchOutcome.status === 'ok' && searchOutcome.items.length > 0) {
+    let primaryEntry: DictionaryEntry | null = null;
+    const exactHit = searchOutcome.items.find(
+      (item) =>
+        item.match === 'exact' ||
+        item.match === 'baku_redirect' ||
+        item.headword.toLowerCase() === searchOutcome.query.toLowerCase()
+    );
+    if (exactHit) {
+      const detail = await dictionaryService.lookupWord(exactHit.slug, {
+        settings: DEFAULT_VERCEL_SETTINGS,
+      });
+      if (detail.status === 'found') {
+        primaryEntry = detail.entry;
+      }
+    }
+    return {
+      ...searchOutcome,
+      entry: primaryEntry,
+    };
+  }
+
+  // Fallback 1: Check Supabase local dictionary database
+  if (q.trim().length >= 2) {
+    const supabaseRes = await searchSupabaseFn(q, { limit }).catch(() => ({
+      items: [],
+      exactEntry: null,
+    }));
+    if (supabaseRes.items.length > 0) {
+      const source = supabaseRes.exactEntry?.source || searchOutcome.source;
+      return {
+        status: 'ok' as const,
+        query: searchOutcome.query || q.trim(),
+        items: supabaseRes.items,
+        entry: supabaseRes.exactEntry,
+        message: '',
+        source,
+        cacheStatus: 'fresh' as const,
+      };
+    }
+  }
+
+  // Fallback 2: When KamusDaring failed/timed out/rate-limited AND not in Supabase -> Gemini AI
+  const upstreamFailed =
+    searchOutcome.status === 'error' || searchOutcome.status === 'rate_limited';
+  if (upstreamFailed && q.trim().length >= 2) {
+    const aiRes = await geminiFallbackFn(q).catch(() => ({ entry: null, suggestions: [] }));
+    if (aiRes.entry) {
+      const items =
+        aiRes.suggestions.length > 0
+          ? aiRes.suggestions.slice(0, limit)
+          : [entryToSearchItem(aiRes.entry, 'exact')];
+      return {
+        status: 'ok' as const,
+        query: searchOutcome.query || q.trim(),
+        items,
+        entry: aiRes.entry,
+        message: '',
+        source: aiRes.entry.source,
+        cacheStatus: aiRes.entry.cacheHit ? ('cache_hit' as const) : ('fresh' as const),
+      };
+    }
+  }
+
+  return {
+    status: searchOutcome.status === 'not_found' ? ('not_found' as const) : ('not_found' as const),
+    query: searchOutcome.query || q.trim(),
+    items: [],
+    entry: null,
+    message:
+      'Tidak ditemukan entri untuk kata ini pada sumber kamus yang sedang digunakan.',
+    source: searchOutcome.source,
+    cacheStatus: 'bypass' as const,
+  };
+}
+
+async function resolveWordLookupWithFallback(
+  dictionaryService: DictionaryService,
+  slug: string,
+  fallbackDeps?: DictionaryFallbackDeps
+) {
+  const lookupSupabaseFn = fallbackDeps?.lookupSupabaseFn || lookupWordInSupabase;
+  const geminiFallbackFn = fallbackDeps?.geminiFallbackFn || generateDictionaryFallbackWithGemini;
+
+  const outcome = await dictionaryService.lookupWord(slug, {
+    settings: DEFAULT_VERCEL_SETTINGS,
+  });
+
+  if (outcome.status === 'found' && outcome.entry) {
+    return outcome;
+  }
+
+  const readableQuery = (outcome.query || slug).replace(/-/g, ' ').trim();
+
+  // Fallback 1: Check Supabase local dictionary database
+  const supabaseEntry = await lookupSupabaseFn(slug).catch(() => null);
+  if (supabaseEntry) {
+    return {
+      status: 'found' as const,
+      query: readableQuery,
+      entry: supabaseEntry,
+      suggestions: outcome.suggestions || [],
+      message: '',
+      source: supabaseEntry.source,
+      cacheStatus: 'fresh' as const,
+    };
+  }
+
+  // Fallback 2: When KamusDaring failed/timed out/rate-limited AND not in Supabase -> Gemini AI
+  const upstreamFailed = outcome.status === 'error' || outcome.status === 'rate_limited';
+  if (upstreamFailed && readableQuery.length >= 2) {
+    const aiRes = await geminiFallbackFn(readableQuery).catch(() => ({
+      entry: null,
+      suggestions: [],
+    }));
+    if (aiRes.entry) {
+      return {
+        status: 'found' as const,
+        query: readableQuery,
+        entry: aiRes.entry,
+        suggestions: aiRes.suggestions.filter((s) => s.slug !== aiRes.entry?.slug),
+        message: '',
+        source: aiRes.entry.source,
+        cacheStatus: aiRes.entry.cacheHit ? ('cache_hit' as const) : ('fresh' as const),
+      };
+    }
+  }
+
+  return {
+    ...outcome,
+    status: outcome.status === 'not_found' ? ('not_found' as const) : ('not_found' as const),
+    entry: null,
+  };
+}
+
 export async function handleDictionaryApiRequest(
   req: VercelLikeRequest,
   res: VercelLikeResponse,
-  deps?: { dictionaryService?: DictionaryService }
+  deps?: { dictionaryService?: DictionaryService } & DictionaryFallbackDeps
 ): Promise<void> {
   if (handlePreflightOrInvalidMethod(req, res)) return;
 
@@ -199,9 +360,7 @@ export async function handleDictionaryApiRequest(
     if (routeKey === 'featured') {
       const dayIndex = Math.floor(Date.now() / 86_400_000) % CURATED_FEATURED_SLUGS.length;
       const todaySlug = CURATED_FEATURED_SLUGS[dayIndex];
-      const dailyOutcome = await dictionaryService.lookupWord(todaySlug, {
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const dailyOutcome = await resolveWordLookupWithFallback(dictionaryService, todaySlug, deps);
       const popularQueries = CURATED_FEATURED_SLUGS.map((slug) => ({
         word: slug.replace(/-/g, ' '),
         slug,
@@ -223,43 +382,105 @@ export async function handleDictionaryApiRequest(
 
     // 2. /api/dictionary/suggest?q=... or ?action=suggest
     if (routeKey === 'suggest') {
+      if (qParam.length < 2) {
+        sendJson(res, 200, {
+          suggestions: [],
+          didYouMean: [],
+          source: dictionaryService.getProvider('kamusdaring').getSourceMeta(),
+          message: '',
+        });
+        return;
+      }
+
+      const searchSupabaseFn = deps?.searchSupabaseFn || searchWordsInSupabase;
+      const geminiFallbackFn = deps?.geminiFallbackFn || generateDictionaryFallbackWithGemini;
+
       const searchOutcome = await dictionaryService.searchWords(qParam, {
         limit: 7,
         settings: DEFAULT_VERCEL_SETTINGS,
       });
 
-      const exactAndPrefix: DictionarySearchItem[] = [];
-      const typoSuggestions: DictionarySearchItem[] = [];
-      for (const item of searchOutcome.items) {
-        if (item.match === 'typo_correction') {
-          typoSuggestions.push(item);
-        } else {
-          exactAndPrefix.push(item);
+      if (searchOutcome.status === 'ok' && searchOutcome.items.length > 0) {
+        const exactAndPrefix: DictionarySearchItem[] = [];
+        const typoSuggestions: DictionarySearchItem[] = [];
+        for (const item of searchOutcome.items) {
+          if (item.match === 'typo_correction') {
+            typoSuggestions.push(item);
+          } else {
+            exactAndPrefix.push(item);
+          }
         }
-      }
-
-      if (searchOutcome.status === 'error' || searchOutcome.status === 'rate_limited') {
-        sendJson(res, searchOutcome.status === 'rate_limited' ? 429 : 503, {
-          suggestions: [],
-          didYouMean: [],
-          source: searchOutcome.source,
-          message: searchOutcome.message,
-          error: searchOutcome.message,
-        });
+        sendJson(
+          res,
+          200,
+          {
+            suggestions: exactAndPrefix.length > 0 ? exactAndPrefix : searchOutcome.items,
+            didYouMean: typoSuggestions,
+            source: searchOutcome.source,
+            message: searchOutcome.message,
+          },
+          'public, s-maxage=120, stale-while-revalidate=300'
+        );
         return;
       }
 
-      sendJson(
-        res,
-        200,
-        {
-          suggestions: exactAndPrefix.length > 0 ? exactAndPrefix : searchOutcome.items,
-          didYouMean: typoSuggestions,
-          source: searchOutcome.source,
-          message: searchOutcome.message,
-        },
-        'public, s-maxage=120, stale-while-revalidate=300'
-      );
+      // Fallback 1: Supabase local words
+      const supabaseRes = await searchSupabaseFn(qParam, { limit: 7 }).catch(() => ({
+        items: [],
+        exactEntry: null,
+      }));
+      if (supabaseRes.items.length > 0) {
+        sendJson(
+          res,
+          200,
+          {
+            suggestions: supabaseRes.items,
+            didYouMean: [],
+            source: supabaseRes.exactEntry?.source || searchOutcome.source,
+            message: '',
+          },
+          'public, s-maxage=120, stale-while-revalidate=300'
+        );
+        return;
+      }
+
+      // Fallback 2: Gemini AI when KamusDaring failed & Supabase empty
+      const upstreamFailed =
+        searchOutcome.status === 'error' || searchOutcome.status === 'rate_limited';
+      if (upstreamFailed && qParam.length >= 3) {
+        const aiRes = await geminiFallbackFn(qParam).catch(() => ({
+          entry: null,
+          suggestions: [],
+        }));
+        if (aiRes.suggestions.length > 0 || aiRes.entry) {
+          const suggestions =
+            aiRes.suggestions.length > 0
+              ? aiRes.suggestions
+              : aiRes.entry
+                ? [entryToSearchItem(aiRes.entry, 'exact')]
+                : [];
+          sendJson(
+            res,
+            200,
+            {
+              suggestions,
+              didYouMean: [],
+              source: aiRes.entry?.source || searchOutcome.source,
+              message: '',
+            },
+            'public, s-maxage=120, stale-while-revalidate=300'
+          );
+          return;
+        }
+      }
+
+      // Always return 200 OK with empty suggestions so the quick-suggest dropdown never crashes
+      sendJson(res, 200, {
+        suggestions: [],
+        didYouMean: [],
+        source: searchOutcome.source,
+        message: '',
+      });
       return;
     }
 
@@ -270,17 +491,8 @@ export async function handleDictionaryApiRequest(
       (!routeKey && (slugParam || wordParam) && !qParam)
     ) {
       const targetSlug = segments[1] || slugParam || wordParam || '';
-      const outcome = await dictionaryService.lookupWord(targetSlug, {
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
-      const httpStatus =
-        outcome.status === 'found'
-          ? 200
-          : outcome.status === 'not_found'
-            ? 404
-            : outcome.status === 'rate_limited'
-              ? 429
-              : 503;
+      const outcome = await resolveWordLookupWithFallback(dictionaryService, targetSlug, deps);
+      const httpStatus = outcome.status === 'found' ? 200 : 404;
 
       sendJson(
         res,
@@ -295,61 +507,35 @@ export async function handleDictionaryApiRequest(
     if (routeKey === 'search' || (!routeKey && qParam)) {
       const limitRaw = Number(getQueryParam(req, searchParams, 'limit') || 8);
       const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(12, limitRaw)) : 8;
-      const searchOutcome = await dictionaryService.searchWords(qParam, {
-        limit,
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
-
-      let primaryEntry: DictionaryEntry | null = null;
-      const exactHit = searchOutcome.items.find(
-        (item) =>
-          item.match === 'exact' ||
-          item.match === 'baku_redirect' ||
-          item.headword.toLowerCase() === searchOutcome.query.toLowerCase()
-      );
-      if (exactHit) {
-        const detail = await dictionaryService.lookupWord(exactHit.slug, {
-          settings: DEFAULT_VERCEL_SETTINGS,
-        });
-        if (detail.status === 'found') {
-          primaryEntry = detail.entry;
-        }
-      }
-
-      const statusCode =
-        searchOutcome.status === 'rate_limited'
-          ? 429
-          : searchOutcome.status === 'error'
-            ? 503
-            : 200;
+      const resolved = await resolveSearchWithFallback(dictionaryService, qParam, limit, deps);
 
       sendJson(
         res,
-        statusCode,
-        {
-          ...searchOutcome,
-          entry: primaryEntry,
-        },
-        statusCode === 200 ? 'public, s-maxage=180, stale-while-revalidate=300' : 'no-store'
+        200,
+        resolved,
+        resolved.status === 'ok' ? 'public, s-maxage=180, stale-while-revalidate=300' : 'no-store'
       );
       return;
     }
 
-    sendJson(res, 400, {
-      status: 'error',
+    sendJson(res, 200, {
+      status: 'not_found',
       query: '',
       items: [],
       entry: null,
-      message: 'Parameter pencarian (q) atau kata (slug) wajib disertakan.',
+      message: 'Masukkan kata kunci pencarian pada parameter q.',
+      source: dictionaryService.getProvider('kamusdaring').getSourceMeta(),
+      cacheStatus: 'bypass',
     });
-  } catch (err) {
-    sendJson(res, 503, {
-      status: 'error',
+  } catch {
+    sendJson(res, 200, {
+      status: 'not_found',
       query: qParam || slugParam || wordParam || '',
       items: [],
       entry: null,
       message: 'Layanan kamus sedang tidak dapat dihubungi. Silakan coba kembali.',
-      error: (err as Error).message,
+      source: dictionaryService.getProvider('kamusdaring').getSourceMeta(),
+      cacheStatus: 'bypass',
     });
   }
 }
@@ -357,7 +543,7 @@ export async function handleDictionaryApiRequest(
 export async function handleWordsApiRequest(
   req: VercelLikeRequest,
   res: VercelLikeResponse,
-  deps?: { dictionaryService?: DictionaryService }
+  deps?: { dictionaryService?: DictionaryService } & DictionaryFallbackDeps
 ): Promise<void> {
   if (handlePreflightOrInvalidMethod(req, res)) return;
 
@@ -386,20 +572,22 @@ export async function handleWordsApiRequest(
         return;
       }
 
-      const searchOutcome = await dictionaryService.searchWords(effectiveQuery, {
-        limit: pageSize,
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const resolved = await resolveSearchWithFallback(
+        dictionaryService,
+        effectiveQuery,
+        pageSize,
+        deps
+      );
 
       sendJson(res, 200, {
-        items: searchOutcome.items,
+        items: resolved.items,
         didYouMean: [],
-        total: searchOutcome.items.length,
+        total: resolved.items.length,
         page: 1,
         pageSize,
         totalPages: 1,
-        source: searchOutcome.source,
-        message: searchOutcome.message,
+        source: resolved.source,
+        message: resolved.message,
       });
       return;
     }
@@ -410,15 +598,12 @@ export async function handleWordsApiRequest(
         sendJson(res, 200, { suggestions: [], didYouMean: [] });
         return;
       }
-      const outcome = await dictionaryService.searchWords(q, {
-        limit: 7,
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const resolved = await resolveSearchWithFallback(dictionaryService, q, 7, deps);
       sendJson(res, 200, {
-        suggestions: outcome.items.filter((i) => i.match !== 'typo_correction'),
-        didYouMean: outcome.items.filter((i) => i.match === 'typo_correction'),
-        source: outcome.source,
-        message: outcome.message,
+        suggestions: resolved.items.filter((i) => i.match !== 'typo_correction'),
+        didYouMean: resolved.items.filter((i) => i.match === 'typo_correction'),
+        source: resolved.source,
+        message: resolved.message,
       });
       return;
     }
@@ -427,9 +612,7 @@ export async function handleWordsApiRequest(
       const today = new Date().toISOString().slice(0, 10);
       const dayIndex = Math.floor(Date.now() / 86_400_000) % CURATED_FEATURED_SLUGS.length;
       const slug = CURATED_FEATURED_SLUGS[dayIndex];
-      const outcome = await dictionaryService.lookupWord(slug, {
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const outcome = await resolveWordLookupWithFallback(dictionaryService, slug, deps);
       sendJson(
         res,
         200,
@@ -462,9 +645,7 @@ export async function handleWordsApiRequest(
 
     if (first === 'random') {
       const pick = RANDOM_WORD_POOL[Math.floor(Math.random() * RANDOM_WORD_POOL.length)];
-      const outcome = await dictionaryService.lookupWord(pick, {
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const outcome = await resolveWordLookupWithFallback(dictionaryService, pick, deps);
       if (outcome.status === 'found' && outcome.entry) {
         sendJson(res, 200, {
           entry: outcome.entry,
@@ -472,15 +653,13 @@ export async function handleWordsApiRequest(
         });
         return;
       }
-      sendJson(res, 404, { error: outcome.message });
+      sendJson(res, 200, { entry: null, word: null, message: outcome.message });
       return;
     }
 
     if (first === 'external-lookup') {
       const q = getQueryParam(req, searchParams, 'q').trim();
-      const lookupResult = await dictionaryService.lookupWord(q, {
-        settings: DEFAULT_VERCEL_SETTINGS,
-      });
+      const lookupResult = await resolveWordLookupWithFallback(dictionaryService, q, deps);
       sendJson(res, 200, {
         status: lookupResult.status,
         entry: lookupResult.entry,
@@ -494,9 +673,7 @@ export async function handleWordsApiRequest(
     }
 
     // /api/words/:slug
-    const outcome = await dictionaryService.lookupWord(segments[0], {
-      settings: DEFAULT_VERCEL_SETTINGS,
-    });
+    const outcome = await resolveWordLookupWithFallback(dictionaryService, segments[0], deps);
     if (outcome.status === 'found' && outcome.entry) {
       sendJson(
         res,
@@ -506,17 +683,12 @@ export async function handleWordsApiRequest(
       );
       return;
     }
-    const statusCode =
-      outcome.status === 'not_found'
-        ? 404
-        : outcome.status === 'rate_limited'
-          ? 429
-          : 503;
-    sendJson(res, statusCode, { error: outcome.message, ...outcome });
-  } catch (err) {
-    sendJson(res, 503, {
-      status: 'error',
-      error: (err as Error).message,
+    sendJson(res, 404, { error: outcome.message, ...outcome });
+  } catch {
+    sendJson(res, 200, {
+      status: 'not_found',
+      items: [],
+      entry: null,
       message: 'Layanan kamus sedang tidak dapat dihubungi. Silakan coba kembali.',
     });
   }

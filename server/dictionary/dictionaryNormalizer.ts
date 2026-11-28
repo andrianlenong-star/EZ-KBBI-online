@@ -1,4 +1,4 @@
-import { slugifyWord } from '../../src/utils/dictionaryEngine';
+import { slugifyWord } from '../../src/utils/dictionaryEngine.js';
 import type {
   DictionaryEntry,
   DictionaryRelation,

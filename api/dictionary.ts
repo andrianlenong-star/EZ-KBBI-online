@@ -2,7 +2,7 @@ import {
   handleDictionaryApiRequest,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from '../server/dictionary/vercelHandler';
+} from '../server/dictionary/vercelHandler.js';
 
 export default async function handler(
   req: VercelLikeRequest,

@@ -491,7 +491,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
               {activeEntry.relations.length > 0 && (
                 <div>
                   <h3 className="text-sm font-semibold text-slate-500">
-                    Kata Turunan &amp; Gabungan Kata
+                    Kata Turunan, Sinonim, Antonim &amp; Gabungan Kata
                   </h3>
                   <div className="mt-2 flex flex-wrap gap-2">
                     {activeEntry.relations.map((rel, idx) => (
@@ -502,9 +502,15 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-[#0F294A] hover:border-blue-300 hover:bg-blue-50"
                       >
                         <span>{rel.word}</span>
-                        {rel.relation === 'compound' && (
+                        {(rel.relation === 'compound' ||
+                          rel.relation === 'synonym' ||
+                          rel.relation === 'antonym') && (
                           <span className="rounded bg-white px-1 py-0.5 text-[10px] font-semibold text-slate-600">
-                            majemuk
+                            {rel.relation === 'compound'
+                              ? 'majemuk'
+                              : rel.relation === 'synonym'
+                                ? 'sinonim'
+                                : 'antonim'}
                           </span>
                         )}
                       </button>

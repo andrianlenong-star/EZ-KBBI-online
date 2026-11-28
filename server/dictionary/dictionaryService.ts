@@ -7,13 +7,13 @@ import type {
   ExternalDictionaryStats,
   ExternalProviderId,
 } from '../../src/types/kamus';
-import { DictionaryCache, type ExternalCacheMetadataStore } from './dictionaryCache';
-import { normalizeSearchQuery, normalizeWordSlug } from './dictionaryNormalizer';
+import { DictionaryCache, type ExternalCacheMetadataStore } from './dictionaryCache.js';
+import { normalizeSearchQuery, normalizeWordSlug } from './dictionaryNormalizer.js';
 import {
   type DictionaryProvider,
   KamusDaringProvider,
   OfficialKBBIProvider,
-} from './dictionaryProvider';
+} from './dictionaryProvider.js';
 
 const NOT_FOUND_MESSAGE =
   'Tidak ditemukan entri untuk kata ini pada sumber kamus yang sedang digunakan.';

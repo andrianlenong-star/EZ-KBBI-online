@@ -8,9 +8,10 @@ import {
   handleWordsApiRequest,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from './vercelHandler';
-import { DictionaryService } from './dictionaryService';
-import { KamusDaringProvider } from './dictionaryProvider';
+} from './vercelHandler.js';
+import { DictionaryService } from './dictionaryService.js';
+import { KamusDaringProvider } from './dictionaryProvider.js';
+import { generateDictionaryFallbackWithGemini } from './dictionaryFallback.js';
 
 function createMockReq(opts: {
   method?: string;
@@ -112,13 +113,29 @@ function createStubDictionaryService(capturedHeaders: Array<Record<string, strin
   });
 }
 
+function createFailingHtmlDictionaryService() {
+  const fetchFn: typeof fetch = async () =>
+    new Response('<!DOCTYPE html><html><body>403 Forbidden by Edge</body></html>', {
+      status: 403,
+      headers: { 'content-type': 'text/html' },
+    });
+
+  return new DictionaryService({
+    providers: {
+      kamusdaring: new KamusDaringProvider({ fetchFn }),
+    },
+  });
+}
+
 test('handleDictionaryApiRequest handles search, word lookup, suggest, featured, CORS, and User-Agent', async () => {
   const captured: Array<Record<string, string>> = [];
   const service = createStubDictionaryService(captured);
 
-  // 1. /api/dictionary/search?q=hantam
   {
-    const req = createMockReq({ url: '/api/dictionary/search?q=hantam&limit=5', query: { slug: ['search'], q: 'hantam', limit: '5' } });
+    const req = createMockReq({
+      url: '/api/dictionary/search?q=hantam&limit=5',
+      query: { slug: ['search'], q: 'hantam', limit: '5' },
+    });
     const mock = createMockRes();
     await handleDictionaryApiRequest(req, mock.res, { dictionaryService: service });
     assert.equal(mock.res.statusCode, 200);
@@ -130,16 +147,17 @@ test('handleDictionaryApiRequest handles search, word lookup, suggest, featured,
     assert.ok(captured[0].userAgent.includes('EduZoneKAMUS'));
   }
 
-  // 2. /api/dictionary/words/hantam
   {
-    const req = createMockReq({ url: '/api/dictionary/words/hantam', query: { slug: ['words', 'hantam'] } });
+    const req = createMockReq({
+      url: '/api/dictionary/words/hantam',
+      query: { slug: ['words', 'hantam'] },
+    });
     const mock = createMockRes();
     await handleDictionaryApiRequest(req, mock.res, { dictionaryService: service });
     assert.equal(mock.res.statusCode, 200);
     assert.equal(mock.getJson().status, 'found');
   }
 
-  // 3. /api/dictionary?q=hantam (root serverless endpoint fallback)
   {
     const req = createMockReq({ url: '/api/dictionary?q=hantam', query: { q: 'hantam' } });
     const mock = createMockRes();
@@ -148,18 +166,22 @@ test('handleDictionaryApiRequest handles search, word lookup, suggest, featured,
     assert.equal(mock.getJson().items[0].slug, 'hantam');
   }
 
-  // 4. /api/dictionary/suggest?q=hantam
   {
-    const req = createMockReq({ url: '/api/dictionary/suggest?q=hantam', query: { slug: ['suggest'], q: 'hantam' } });
+    const req = createMockReq({
+      url: '/api/dictionary/suggest?q=hantam',
+      query: { slug: ['suggest'], q: 'hantam' },
+    });
     const mock = createMockRes();
     await handleDictionaryApiRequest(req, mock.res, { dictionaryService: service });
     assert.equal(mock.res.statusCode, 200);
     assert.ok(Array.isArray(mock.getJson().suggestions));
   }
 
-  // 5. /api/dictionary/featured
   {
-    const req = createMockReq({ url: '/api/dictionary/featured', query: { slug: ['featured'] } });
+    const req = createMockReq({
+      url: '/api/dictionary/featured',
+      query: { slug: ['featured'] },
+    });
     const mock = createMockRes();
     await handleDictionaryApiRequest(req, mock.res, { dictionaryService: service });
     assert.equal(mock.res.statusCode, 200);
@@ -167,7 +189,6 @@ test('handleDictionaryApiRequest handles search, word lookup, suggest, featured,
     assert.ok(mock.getJson().popularQueries.length > 0);
   }
 
-  // 6. OPTIONS preflight
   {
     const req = createMockReq({ method: 'OPTIONS', url: '/api/dictionary/search' });
     const mock = createMockRes();
@@ -176,12 +197,154 @@ test('handleDictionaryApiRequest handles search, word lookup, suggest, featured,
     assert.equal(mock.headers.get('access-control-allow-origin'), '*');
   }
 
-  // 7. Disallowed POST method
   {
     const req = createMockReq({ method: 'POST', url: '/api/dictionary/search' });
     const mock = createMockRes();
     await handleDictionaryApiRequest(req, mock.res, { dictionaryService: service });
     assert.equal(mock.res.statusCode, 405);
+  }
+});
+
+test('KamusDaring HTML/403 failure safely falls back to Supabase then Gemini and returns 200 OK', async () => {
+  const failingService = createFailingHtmlDictionaryService();
+
+  // 1. Supabase fallback hit when KamusDaring returns 403 HTML
+  {
+    const req = createMockReq({
+      url: '/api/dictionary/search?q=lestari',
+      query: { slug: ['search'], q: 'lestari' },
+    });
+    const mock = createMockRes();
+    await handleDictionaryApiRequest(req, mock.res, {
+      dictionaryService: failingService,
+      searchSupabaseFn: async () => ({
+        items: [
+          {
+            slug: 'lestari',
+            headword: 'lestari',
+            syllables: 'les·ta·ri',
+            match: 'exact',
+            note: 'Adjektiva (a)',
+            preview: 'tetap seperti keadaannya semula; tidak berubah; bertahan',
+          },
+        ],
+        exactEntry: {
+          slug: 'lestari',
+          headword: 'lestari',
+          syllables: 'les·ta·ri',
+          pronunciation: '/les.ta.ri/',
+          etymology: null,
+          rootWord: null,
+          wordClasses: ['Adjektiva (a)'],
+          domains: ['Lingkungan'],
+          registers: [],
+          originLanguages: [],
+          senses: [
+            {
+              number: 1,
+              wordClass: 'Adjektiva (a)',
+              domain: null,
+              definition: 'tetap seperti keadaannya semula; bertahan; kekal',
+              examples: ['Hutan lindung harus dijaga agar tetap lestari.'],
+            },
+          ],
+          relations: [{ slug: 'kekal', word: 'kekal', relation: 'synonym' }],
+          rhymes: [],
+          synonyms: ['kekal'],
+          correction: null,
+          meta: null,
+          source: {
+            providerId: 'kamusdaring',
+            providerName: 'Supabase Local Dictionary',
+            displayName: 'Basis Data Kamus EduZone KAMUS',
+            sourceUrl: 'https://kamusdaring.web.id/lestari',
+            apiUrl: 'https://kamusdaring.web.id/v1',
+            docsUrl: 'https://kamusdaring.web.id/v1/docs',
+            isOfficialBadanBahasa: false,
+            disclaimer: 'Basis data Supabase',
+          },
+          retrievedAt: new Date().toISOString(),
+          expiresAt: new Date().toISOString(),
+          cacheHit: false,
+        },
+      }),
+    });
+    assert.equal(mock.res.statusCode, 200);
+    const body = mock.getJson();
+    assert.equal(body.status, 'ok');
+    assert.equal(body.entry.headword, 'lestari');
+  }
+
+  // 2. Gemini fallback when KamusDaring fails AND Supabase returns empty
+  {
+    const geminiResult = await generateDictionaryFallbackWithGemini('merdeka', {
+      generateFn: async () =>
+        JSON.stringify({
+          isValidIndonesianTerm: true,
+          headword: 'merdeka',
+          syllables: 'mer·de·ka',
+          pronunciation: '/mer.de.ka/',
+          wordClass: 'Adjektiva (a)',
+          rootWord: '',
+          senses: [
+            {
+              wordClass: 'Adjektiva (a)',
+              definition: 'bebas dari perhambaan, penjajahan, dan sebagainya; berdiri sendiri.',
+              example: 'Bangsa Indonesia menjadi negara yang merdeka sejak tahun 1945.',
+            },
+          ],
+          synonyms: ['bebas', 'berdaulat'],
+          antonyms: ['terjajah', 'terikat'],
+          derivedWords: ['kemerdekaan', 'memerdekakan'],
+          relatedSuggestions: [
+            {
+              headword: 'kemerdekaan',
+              syllables: 'ke·mer·de·ka·an',
+              wordClass: 'Nomina (n)',
+              preview: 'keadaan (hal) berdiri sendiri (bebas, lepas, tidak terjajah lagi)',
+            },
+          ],
+        }),
+    });
+
+    assert.ok(geminiResult.entry);
+    assert.equal(geminiResult.entry.headword, 'merdeka');
+    assert.equal(geminiResult.entry.pronunciation, '/mer.de.ka/');
+    assert.deepEqual(geminiResult.entry.synonyms, ['bebas', 'berdaulat']);
+    assert.ok(
+      geminiResult.entry.relations.some((r) => r.relation === 'antonym' && r.word === 'terjajah')
+    );
+
+    const req = createMockReq({
+      url: '/api/dictionary/suggest?q=merdeka',
+      query: { slug: ['suggest'], q: 'merdeka' },
+    });
+    const mock = createMockRes();
+    await handleDictionaryApiRequest(req, mock.res, {
+      dictionaryService: failingService,
+      searchSupabaseFn: async () => ({ items: [], exactEntry: null }),
+      geminiFallbackFn: async () => geminiResult,
+    });
+    assert.equal(mock.res.statusCode, 200);
+    const suggestBody = mock.getJson();
+    assert.ok(suggestBody.suggestions.length >= 1);
+    assert.equal(suggestBody.suggestions[0].headword, 'merdeka');
+  }
+
+  // 3. Even when all providers fail and no Gemini key is provided, returns 200 OK gracefully (never 500)
+  {
+    const req = createMockReq({
+      url: '/api/dictionary/search?q=katalis',
+      query: { slug: ['search'], q: 'katalis' },
+    });
+    const mock = createMockRes();
+    await handleDictionaryApiRequest(req, mock.res, {
+      dictionaryService: failingService,
+      searchSupabaseFn: async () => ({ items: [], exactEntry: null }),
+      geminiFallbackFn: async () => ({ entry: null, suggestions: [] }),
+    });
+    assert.equal(mock.res.statusCode, 200);
+    assert.equal(mock.getJson().status, 'not_found');
   }
 });
 

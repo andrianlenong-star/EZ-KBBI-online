@@ -10,7 +10,7 @@ import {
   normalizeKamusDaringSearchResponse,
   normalizeSearchQuery,
   normalizeWordSlug,
-} from './dictionaryNormalizer';
+} from './dictionaryNormalizer.js';
 
 export class DictionaryError extends Error {
   readonly code: DictionaryErrorCode;
@@ -190,7 +190,7 @@ export class KamusDaringProvider implements DictionaryProvider {
 
     const safeLimit = Math.max(1, Math.min(12, opts?.limit ?? 8));
     const endpoint = `${this.config.baseUrl}/search?q=${encodeURIComponent(clean)}&limit=${safeLimit}`;
-    const timeoutMs = opts?.timeoutMs ?? 8000;
+    const timeoutMs = opts?.timeoutMs ?? 5000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -198,7 +198,7 @@ export class KamusDaringProvider implements DictionaryProvider {
       const res = await this.fetchFn(endpoint, {
         method: 'GET',
         headers: {
-          Accept: 'application/json',
+          Accept: 'application/json, text/plain;q=0.9',
           'User-Agent': 'EduZoneKAMUS/2.0 (Live Dictionary Client)',
         },
         signal: controller.signal,
@@ -244,7 +244,11 @@ export class KamusDaringProvider implements DictionaryProvider {
 
       let body: unknown;
       try {
-        body = await res.json();
+        const rawText = await res.text();
+        if (!rawText || rawText.trimStart().startsWith('<')) {
+          throw new Error('Non-JSON payload');
+        }
+        body = JSON.parse(rawText);
       } catch {
         return {
           kind: 'error',
@@ -301,13 +305,13 @@ export class KamusDaringProvider implements DictionaryProvider {
     }
 
     const endpoint = `${this.config.baseUrl}/words/${encodeURIComponent(cleanSlug)}`;
-    const timeoutMs = opts?.timeoutMs ?? 8000;
+    const timeoutMs = opts?.timeoutMs ?? 5000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const headers: Record<string, string> = {
-        Accept: 'application/json',
+        Accept: 'application/json, text/plain;q=0.9',
         'User-Agent': 'EduZoneKAMUS/2.0 (Live Dictionary Client)',
       };
       if (opts?.etag) {
@@ -379,7 +383,11 @@ export class KamusDaringProvider implements DictionaryProvider {
 
       let body: unknown;
       try {
-        body = await res.json();
+        const rawText = await res.text();
+        if (!rawText || rawText.trimStart().startsWith('<')) {
+          throw new Error('Non-JSON payload');
+        }
+        body = JSON.parse(rawText);
       } catch {
         return {
           kind: 'error',
