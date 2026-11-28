@@ -1,8 +1,8 @@
-import type { VocabularyEntry } from '../types/kamus';
-import { SEED_VOCAB_SYNONYMS } from './seedVocabSynonyms';
-import { SEED_VOCAB_ANTONYMS } from './seedVocabAntonyms';
-import { SEED_VOCAB_PROVERBS } from './seedVocabProverbs';
-import { SEED_VOCAB_IDIOMS } from './seedVocabIdioms';
+import type { VocabularyEntry } from '../types/kamus.js';
+import { SEED_VOCAB_SYNONYMS } from './seedVocabSynonyms.js';
+import { SEED_VOCAB_ANTONYMS } from './seedVocabAntonyms.js';
+import { SEED_VOCAB_PROVERBS } from './seedVocabProverbs.js';
+import { SEED_VOCAB_IDIOMS } from './seedVocabIdioms.js';
 
 export {
   SEED_VOCAB_SYNONYMS,

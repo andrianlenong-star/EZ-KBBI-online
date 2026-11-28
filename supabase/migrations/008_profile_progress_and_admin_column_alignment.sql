@@ -11,6 +11,21 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 -- ============================================================================
 -- 1. PENYELARASAN KOLOM & KEAMANAN user_profiles
 -- ============================================================================
+CREATE TABLE IF NOT EXISTS public.user_profiles (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  display_name TEXT NOT NULL DEFAULT 'Pembelajar Bahasa',
+  education_level TEXT NOT NULL DEFAULT 'Umum',
+  avatar_url TEXT,
+  role TEXT NOT NULL DEFAULT 'user',
+  admin TEXT,
+  xp INTEGER NOT NULL DEFAULT 0,
+  level INTEGER NOT NULL DEFAULT 1,
+  streak_days INTEGER NOT NULL DEFAULT 0,
+  last_active_date DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 ALTER TABLE public.user_profiles
   ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT 'Pembelajar Bahasa',
   ADD COLUMN IF NOT EXISTS education_level TEXT NOT NULL DEFAULT 'Umum',

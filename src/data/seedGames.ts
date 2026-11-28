@@ -1,6 +1,6 @@
-import { GAME_LIST } from '../engine/GameRegistry';
-import { ALL_SEED_GAME_QUESTIONS } from './questions';
-import type { GameCategoryConfig, GameQuestionFull, GameType } from '../types/kamus';
+import { GAME_LIST } from '../engine/GameRegistry.js';
+import { ALL_SEED_GAME_QUESTIONS } from './questions/index.js';
+import type { GameCategoryConfig, GameQuestionFull, GameType } from '../types/kamus.js';
 
 export type GameCatalogMeta = GameCategoryConfig;
 

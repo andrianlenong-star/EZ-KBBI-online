@@ -1,4 +1,4 @@
-import { slugifyWord } from '../src/utils/dictionaryEngine';
+import { slugifyWord } from '../src/utils/dictionaryEngine.js';
 import type {
   ExternalCacheMetadataRecord,
   ExternalCacheStatus,
@@ -9,7 +9,7 @@ import type {
   ExternalLookupMatch,
   ExternalLookupResponse,
   ExternalProviderId,
-} from '../src/types/kamus';
+} from '../src/types/kamus.js';
 
 export interface ExternalProviderConfig {
   id: ExternalProviderId;

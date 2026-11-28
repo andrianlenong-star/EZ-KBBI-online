@@ -1,19 +1,19 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { getSupabaseAdmin } from './supabaseAdmin';
-import { SEED_CATEGORIES, SEED_WORDS } from '../src/data/seedDictionary';
-import { SEED_LEARNING_MODULES } from '../src/data/seedLearning';
-import { SEED_GAME_QUESTIONS } from '../src/data/seedGames';
-import { SEED_VOCABULARY_BANK } from '../src/data/seedVocabularyBank';
-import { slugifyWord } from '../src/utils/dictionaryEngine';
-import { calculateLevelFromXp } from '../src/utils/gameEngine';
-import { sortLearningMaterials } from '../src/utils/learningEngine';
-import { normalizeHeadword } from '../src/utils/vocabularyEngine';
-import { GAME_LIST } from '../src/engine/GameRegistry';
+import { getSupabaseAdmin } from './supabaseAdmin.js';
+import { SEED_CATEGORIES } from '../src/data/seedDictionary.js';
+import { SEED_LEARNING_MODULES } from '../src/data/seedLearning.js';
+import { SEED_GAME_QUESTIONS } from '../src/data/seedGames.js';
+import { SEED_VOCABULARY_BANK } from '../src/data/seedVocabularyBank.js';
+import { slugifyWord } from '../src/utils/dictionaryEngine.js';
+import { calculateLevelFromXp } from '../src/utils/gameEngine.js';
+import { sortLearningMaterials } from '../src/utils/learningEngine.js';
+import { normalizeHeadword } from '../src/utils/vocabularyEngine.js';
+import { GAME_LIST } from '../src/engine/GameRegistry.js';
 import {
   buildLearningTrendSeries,
   computeGameCounts,
   resolveUserRoleFromProfileRow,
-} from '../src/utils/profileProgressEngine';
+} from '../src/utils/profileProgressEngine.js';
 import type {
   AiExplanationMode,
   AppSettingsState,
@@ -39,9 +39,8 @@ import type {
   VocabularyRelationItem,
   WordCategory,
   WordEntry,
-  WordSuggestionItem,
-} from '../src/types/kamus';
-import type { ExternalCacheMetadataStore } from './dictionary/dictionaryCache';
+} from '../src/types/kamus.js';
+import type { ExternalCacheMetadataStore } from './dictionary/dictionaryCache.js';
 
 export class SupabaseSchemaError extends Error {
   code = 'SUPABASE_SCHEMA_MISSING';
@@ -77,7 +76,7 @@ function throwIfSupabaseError(err: { code?: string; message: string } | null, co
   if (!err) return;
   if (isMissingTableError(err)) {
     throw new SupabaseSchemaError(
-      'Tabel basis data Supabase belum dibuat. Jalankan /supabase/migrations/001_initial_schema.sql dan /supabase/seed.sql di SQL Editor Supabase terlebih dahulu.'
+      'Tabel basis data Supabase belum lengkap. Jalankan /supabase/migrations/009_production_schema_completeness.sql di SQL Editor Supabase terlebih dahulu.'
     );
   }
   throw new Error(`${context}: ${err.message}`);
@@ -94,16 +93,26 @@ function requireClient(): SupabaseClient {
 export async function checkSupabaseSchemaReady(): Promise<{ ready: boolean; error?: string }> {
   const sb = getSupabaseAdmin();
   if (!sb) return { ready: false, error: 'Supabase belum dikonfigurasi.' };
-  const { error, status } = await sb.from('words').select('id').limit(1);
-  if (error || status >= 400) {
-    if (isMissingTableError(error) || status === 404) {
+  const checks = await Promise.all([
+    sb.from('user_profiles').select('id').limit(1),
+    sb.from('learning_contents').select('id').limit(1),
+    sb.from('game_questions').select('id').limit(1),
+    sb.from('vocabulary_entries').select('id').limit(1),
+  ]);
+  for (const res of checks) {
+    if (res.error || res.status >= 400) {
+      if (isMissingTableError(res.error) || res.status === 404) {
+        return {
+          ready: false,
+          error:
+            'Skema tabel Supabase belum dimigrasi lengkap. Jalankan /supabase/migrations/009_production_schema_completeness.sql di SQL Editor Supabase.',
+        };
+      }
       return {
         ready: false,
-        error:
-          'Skema tabel Supabase belum dimigrasi. Jalankan /supabase/migrations/001_initial_schema.sql dan /supabase/migrations/002_schema_repairs.sql di SQL Editor Supabase.',
+        error: res.error?.message || `Gagal memeriksa tabel Supabase (HTTP ${res.status}).`,
       };
     }
-    return { ready: false, error: error?.message || `Gagal memeriksa tabel Supabase (HTTP ${status}).` };
   }
   return { ready: true };
 }
@@ -200,6 +209,9 @@ export async function fetchSupabaseWords(includeUnpublished = false): Promise<Wo
     query = query.in('verification_status', ['published', 'verified']);
   }
   const { data, error } = await query;
+  if (error && isMissingTableError(error)) {
+    return [];
+  }
   throwIfSupabaseError(error, 'Gagal mengambil data kamus dari Supabase');
   return (data || []).map((row) => mapSupabaseWordRow(row as Record<string, unknown>));
 }
@@ -220,6 +232,9 @@ export async function fetchSupabaseCategories(publishedWords: WordEntry[]): Prom
     .order('display_order', { ascending: true })
     .order('name', { ascending: true });
 
+  if (error && isMissingTableError(error)) {
+    return [];
+  }
   throwIfSupabaseError(error, 'Gagal mengambil kategori dari Supabase');
 
   return (data || []).map((cat) => ({
@@ -251,9 +266,6 @@ export async function fetchSupabaseDailyWord(publishedWords: WordEntry[]): Promi
 
   if (error && !isMissingTableError(error)) {
     throw new Error(`Gagal memuat kosakata hari ini: ${error.message}`);
-  }
-  if (error && isMissingTableError(error)) {
-    throwIfSupabaseError(error, 'Gagal memuat kosakata hari ini');
   }
 
   if (todayRow) {
@@ -555,29 +567,44 @@ export async function syncLearningModulesToSupabase(): Promise<{
     );
 
     let learningInserted = 0;
+    let hadError = false;
     if (missing.length > 0) {
       let useExtended = true;
       const chunkSize = 40;
       for (let i = 0; i < missing.length; i += chunkSize) {
         const chunk = missing.slice(i, i + chunkSize);
         let payload = chunk.map((m) => buildLearningDbPayload(m, useExtended));
-        let { error } = await sb.from('learning_contents').insert(payload);
+        let res = useExtended
+          ? await sb
+              .from('learning_contents')
+              .upsert(payload, { onConflict: 'material_code', ignoreDuplicates: true })
+          : await sb.from('learning_contents').insert(payload);
 
-        if (error && useExtended && isMissingColumnError(error)) {
+        if (res.error && useExtended && isMissingColumnError(res.error)) {
           useExtended = false;
           payload = chunk.map((m) => buildLearningDbPayload(m, false));
-          const retry = await sb.from('learning_contents').insert(payload);
-          error = retry.error;
+          res = await sb.from('learning_contents').insert(payload);
         }
 
-        if (error) {
-          throwIfSupabaseError(error, 'Gagal menyinkronkan bank materi pembelajaran ke Supabase');
+        if (res.error) {
+          if (res.error.code === '23505') {
+            for (const row of payload) {
+              const single = await sb.from('learning_contents').insert(row);
+              if (!single.error) learningInserted += 1;
+            }
+          } else {
+            hadError = true;
+            throwIfSupabaseError(res.error, 'Gagal menyinkronkan bank materi pembelajaran ke Supabase');
+          }
+        } else {
+          learningInserted += chunk.length;
         }
-        learningInserted += chunk.length;
       }
     }
 
-    initialLearningSyncCompleted = true;
+    if (!hadError) {
+      initialLearningSyncCompleted = true;
+    }
     return {
       learningInserted,
       totalAfterSync: (existingRows?.length || 0) + learningInserted,
@@ -906,28 +933,35 @@ export async function syncGameQuestionBankToSupabase(): Promise<{
 
     let questionsInserted = 0;
     let useExtendedColumns = true;
+    let hadError = false;
     const chunkSize = 60;
 
     for (let i = 0; i < missing.length; i += chunkSize) {
       const batch = missing.slice(i, i + chunkSize);
       let rows = batch.map((q) => buildQuestionDbPayload(q, useExtendedColumns));
-      let { error } = await sb.from('game_questions').insert(rows);
+      let res = useExtendedColumns
+        ? await sb
+            .from('game_questions')
+            .upsert(rows, { onConflict: 'question_code', ignoreDuplicates: true })
+        : await sb.from('game_questions').insert(rows);
 
-      if (error && useExtendedColumns && isMissingColumnError(error)) {
+      if (res.error && useExtendedColumns && isMissingColumnError(res.error)) {
         useExtendedColumns = false;
         rows = batch.map((q) => buildQuestionDbPayload(q, false));
-        const retry = await sb.from('game_questions').insert(rows);
-        error = retry.error;
+        res = await sb.from('game_questions').insert(rows);
       }
 
-      if (error) {
-        console.warn('Warning inserting game question batch:', error.message);
+      if (res.error) {
+        hadError = true;
+        console.warn('Warning inserting game question batch:', res.error.message);
       } else {
         questionsInserted += batch.length;
       }
     }
 
-    initialGameSyncCompleted = true;
+    if (!hadError) {
+      initialGameSyncCompleted = true;
+    }
     return {
       questionsInserted,
       totalAfterSync: existingKeys.size + questionsInserted,
@@ -1792,25 +1826,27 @@ export async function fetchSupabaseFavoriteSnapshots(
     }
 
     if (legacyWordIds.length > 0) {
-      const { data: legacyWords } = await sb
+      const { data: legacyWords, error: legacyWordsErr } = await sb
         .from('words')
         .select('id, word, slug, part_of_speech, source_name, word_definitions(definition_text, definition_order)')
         .in('id', legacyWordIds);
-      for (const w of legacyWords || []) {
-        const s = String(w.slug);
-        if (!seenSlugs.has(s)) {
-          seenSlugs.add(s);
-          const defs = Array.isArray(w.word_definitions) ? w.word_definitions : [];
-          const firstDef = defs[0] as Record<string, unknown> | undefined;
-          snapshots.push({
-            slug: s,
-            word: String(w.word),
-            partOfSpeech: String(w.part_of_speech || ''),
-            shortDefinition: firstDef ? String(firstDef.definition_text || '') : '',
-            sourceName: String(w.source_name || 'KamusDaring (kamusdaring.web.id)'),
-            sourceUrl: `https://kamusdaring.web.id/${encodeURIComponent(s)}`,
-            savedAt: new Date().toISOString(),
-          });
+      if (!legacyWordsErr) {
+        for (const w of legacyWords || []) {
+          const s = String(w.slug);
+          if (!seenSlugs.has(s)) {
+            seenSlugs.add(s);
+            const defs = Array.isArray(w.word_definitions) ? w.word_definitions : [];
+            const firstDef = defs[0] as Record<string, unknown> | undefined;
+            snapshots.push({
+              slug: s,
+              word: String(w.word),
+              partOfSpeech: String(w.part_of_speech || ''),
+              shortDefinition: firstDef ? String(firstDef.definition_text || '') : '',
+              sourceName: String(w.source_name || 'KamusDaring (kamusdaring.web.id)'),
+              sourceUrl: `https://kamusdaring.web.id/${encodeURIComponent(s)}`,
+              savedAt: new Date().toISOString(),
+            });
+          }
         }
       }
     }
@@ -2419,12 +2455,17 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
 }> {
   const sb = requireClient();
 
+  await Promise.allSettled([
+    initialLearningSyncCompleted ? Promise.resolve() : syncLearningModulesToSupabase(),
+    initialGameSyncCompleted ? Promise.resolve() : syncGameQuestionBankToSupabase(),
+    initialVocabSyncCompleted ? Promise.resolve() : syncVocabularyEntriesToSupabase(),
+  ]);
+
   const [
     learnRes,
     qRes,
     aiCountRes,
     aiLogsRes,
-    sugRes,
     usersCountRes,
     usersRes,
     authUsersRes,
@@ -2442,7 +2483,6 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
       .select('id, explanation_mode, user_message, feedback, created_at')
       .order('created_at', { ascending: false })
       .limit(25),
-    sb.from('word_suggestions').select('*').order('created_at', { ascending: false }).limit(50),
     sb.from('user_profiles').select('id', { count: 'exact', head: true }),
     sb.from('user_profiles').select('*').order('xp', { ascending: false }).limit(100),
     sb.auth.admin.listUsers({ perPage: 200 }).catch(() => ({ data: { users: [] }, error: null })),
@@ -2450,7 +2490,15 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
     sb.from('vocabulary_entries').select('id', { count: 'exact', head: true }).eq('entry_type', 'antonym'),
     sb.from('vocabulary_entries').select('id', { count: 'exact', head: true }).eq('entry_type', 'proverb'),
     sb.from('vocabulary_entries').select('id', { count: 'exact', head: true }).eq('entry_type', 'idiom'),
-    fetchSupabaseSettings(),
+    fetchSupabaseSettings().catch(() => ({
+      siteName: 'EduZone KAMUS',
+      tagline: 'Kenali Kata. Pahami Makna. Kuasai Bahasa.',
+      aiDailyLimit: 40,
+      allowPublicWordSuggestions: false,
+      externalLookupEnabled: true,
+      externalProvider: 'kamusdaring' as const,
+      externalCacheDurationMinutes: 1440,
+    })),
   ]);
 
   const emailById = new Map<string, string>();
@@ -2462,28 +2510,6 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
   }
 
   const vocabMissing = isMissingTableError(synCountRes.error);
-
-  const suggestions: WordSuggestionItem[] = (sugRes.data || []).map((s) => ({
-    id: String(s.id),
-    suggestedWord: String(s.suggested_word),
-    partOfSpeech: String(s.part_of_speech || 'Nomina (n)'),
-    proposedMeaning: String(s.proposed_meaning),
-    exampleSentence: String(s.example_sentence || ''),
-    sourceType: s.source_type === 'editorial' ? 'editorial' : 'community',
-    status:
-      s.status === 'pending_review' ||
-      s.status === 'approved' ||
-      s.status === 'rejected'
-        ? s.status
-        : 'pending',
-    verificationStatus:
-      s.verification_status === 'approved' || s.verification_status === 'rejected'
-        ? s.verification_status
-        : 'pending_review',
-    adminNotes: s.admin_notes ? String(s.admin_notes) : undefined,
-    reviewedAt: s.reviewed_at ? String(s.reviewed_at) : undefined,
-    createdAt: String(s.created_at),
-  }));
 
   const users: UserProfileState[] = (usersRes.data || []).map((u) => ({
     id: String(u.id),
@@ -2507,15 +2533,10 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
     proverbCount: vocabMissing ? 0 : prvCountRes.count || 0,
     idiomCount: vocabMissing ? 0 : idmCountRes.count || 0,
     vocabularyMigrationReady: !vocabMissing,
-    learningModulesCount: learnRes.count || 0,
-    gameQuestionsCount: qRes.count || 0,
-    aiRequestsCount: aiCountRes.count || 0,
-    pendingSuggestionsCount: suggestions.filter(
-      (s) =>
-        s.status === 'pending' ||
-        s.status === 'pending_review' ||
-        s.verificationStatus === 'pending_review'
-    ).length,
+    learningModulesCount: isMissingTableError(learnRes.error) ? 0 : learnRes.count || 0,
+    gameQuestionsCount: isMissingTableError(qRes.error) ? 0 : qRes.count || 0,
+    aiRequestsCount: isMissingTableError(aiCountRes.error) ? 0 : aiCountRes.count || 0,
+    pendingSuggestionsCount: 0,
     aiLogs: (aiLogsRes.data || []).map((a) => ({
       id: String(a.id),
       mode: String(a.explanation_mode),
@@ -2523,7 +2544,7 @@ export async function fetchSupabaseAdminAnalytics(): Promise<{
       feedback: a.feedback ? String(a.feedback) : undefined,
       createdAt: String(a.created_at),
     })),
-    suggestions,
+    suggestions: [],
     users,
     settings,
   };
@@ -2536,6 +2557,9 @@ export async function fetchSupabaseDailySchedule(): Promise<DailyWordScheduleIte
     .select('id, word_id, featured_date, editorial_highlight, words(word, slug)')
     .order('featured_date', { ascending: false })
     .limit(30);
+  if (error && isMissingTableError(error)) {
+    return [];
+  }
   throwIfSupabaseError(error, 'Gagal mengambil jadwal kata harian');
 
   return (data || []).map((r: Record<string, unknown>) => {
@@ -2553,7 +2577,7 @@ export async function fetchSupabaseDailySchedule(): Promise<DailyWordScheduleIte
   });
 }
 
-export async function seedEditorialContentToSupabase(adminUserId?: string): Promise<{
+export async function seedEditorialContentToSupabase(_adminUserId?: string): Promise<{
   categoriesInserted: number;
   wordsInserted: number;
   learningInserted: number;
@@ -2580,75 +2604,17 @@ export async function seedEditorialContentToSupabase(adminUserId?: string): Prom
     }
   }
 
-  let wordsInserted = 0;
-  for (const w of SEED_WORDS) {
-    const { data: exists } = await sb.from('words').select('id').eq('slug', w.slug).maybeSingle();
-    if (!exists) {
-      const created = await createSupabaseWordFull({
-        word: w.word,
-        slug: w.slug,
-        partOfSpeech: w.partOfSpeech,
-        category: w.category,
-        definition: w.definitions[0]?.text || '',
-        pronunciation: w.pronunciation,
-        syllables: w.syllables,
-        synonyms: w.synonyms,
-        antonyms: w.antonyms,
-        relatedWords: w.relatedWords,
-        example: w.examples[0]?.sentence,
-        rootWord: w.rootWord || w.word,
-        derivedWords: w.derivedWords,
-        nonStandardForms: w.nonStandardForms,
-        isStandard: w.isStandard,
-        sourceAttribution: w.sourceAttribution,
-        sourceType: w.sourceType,
-        verificationStatus: w.verificationStatus,
-        createdBy: adminUserId,
-      });
-
-      if (w.etymology) {
-        await sb.from('word_etymologies').insert({
-          word_id: created.id,
-          origin_language: w.etymology.originLanguage,
-          root_form: w.etymology.rootForm,
-          historical_note: w.etymology.historicalNote,
-          source_note: w.etymology.sourceNote,
-        });
-      }
-      wordsInserted++;
-    }
-  }
-
   const syncedLearning = await syncLearningModulesToSupabase();
   const learningInserted = syncedLearning.learningInserted;
 
   const syncedGames = await syncGameQuestionBankToSupabase();
   const questionsInserted = syncedGames.questionsInserted;
 
-  // Ensure editorial 'hantam' suggestion exists in pending_review state (never published to words)
-  const { data: hantamSug } = await sb
-    .from('word_suggestions')
-    .select('id')
-    .ilike('suggested_word', 'hantam')
-    .maybeSingle();
-  if (!hantamSug) {
-    await sb
-      .from('word_suggestions')
-      .insert({
-        suggested_word: 'hantam',
-        part_of_speech: 'verb',
-        proposed_meaning: 'memukul dengan keras atau membenturkan sesuatu dengan keras',
-        example_sentence: 'Ia menghantam bola dengan kuat.',
-        source_type: 'editorial',
-        status: 'pending_review',
-        verification_status: 'pending_review',
-      })
-      .then(() => {}, () => {});
-  }
+  await syncVocabularyEntriesToSupabase().catch(() => {});
 
   return {
     categoriesInserted,
-    wordsInserted,
+    wordsInserted: 0,
     learningInserted,
     questionsInserted,
   };
@@ -2731,12 +2697,13 @@ export async function syncVocabularyEntriesToSupabase(): Promise<{
     );
 
     let inserted = 0;
+    let hadError = false;
     const chunkSize = 50;
     for (let i = 0; i < missing.length; i += chunkSize) {
       const batch = missing.slice(i, i + chunkSize);
       const { data: insertedRows, error: insErr } = await sb
         .from('vocabulary_entries')
-        .insert(
+        .upsert(
           batch.map((e) => ({
             entry_type: e.entryType,
             headword: e.headword,
@@ -2751,11 +2718,13 @@ export async function syncVocabularyEntriesToSupabase(): Promise<{
             source_name: e.sourceName,
             source_url: e.sourceUrl || null,
             is_published: e.isPublished,
-          }))
+          })),
+          { onConflict: 'entry_type,normalized_headword', ignoreDuplicates: true }
         )
         .select('id, entry_type, normalized_headword');
 
       if (insErr) {
+        hadError = true;
         console.warn('Warning auto-syncing vocabulary_entries batch:', insErr.message);
         continue;
       }
@@ -2786,12 +2755,16 @@ export async function syncVocabularyEntriesToSupabase(): Promise<{
         }
       }
       if (relRows.length > 0) {
-        await sb.from('vocabulary_relations').insert(relRows);
+        await sb
+          .from('vocabulary_relations')
+          .upsert(relRows, { onConflict: 'entry_id,relation_type,related_word', ignoreDuplicates: true });
       }
       inserted += insertedRows?.length || batch.length;
     }
 
-    initialVocabSyncCompleted = true;
+    if (!hadError) {
+      initialVocabSyncCompleted = true;
+    }
     return {
       inserted,
       totalAfterSync: existingKeys.size + inserted,

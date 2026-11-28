@@ -5,6 +5,8 @@ import type {
   DictionarySearchItem,
 } from '../../src/types/kamus.js';
 import { SEED_CATEGORIES } from '../../src/data/seedDictionary.js';
+import { isServerSupabaseConfigured } from '../supabaseAdmin.js';
+import { fetchSupabaseCategories } from '../supabaseRepository.js';
 import { DictionaryService } from './dictionaryService.js';
 import { KamusDaringProvider, resolveDictionaryApiBaseUrl } from './dictionaryProvider.js';
 import {
@@ -699,10 +701,21 @@ export async function handleCategoriesApiRequest(
   res: VercelLikeResponse
 ): Promise<void> {
   if (handlePreflightOrInvalidMethod(req, res)) return;
+  let categories = SEED_CATEGORIES;
+  if (isServerSupabaseConfigured) {
+    try {
+      const liveCategories = await fetchSupabaseCategories([]);
+      if (Array.isArray(liveCategories) && liveCategories.length > 0) {
+        categories = liveCategories;
+      }
+    } catch {
+      categories = SEED_CATEGORIES;
+    }
+  }
   sendJson(
     res,
     200,
-    { categories: SEED_CATEGORIES },
+    { categories },
     'public, s-maxage=3600, stale-while-revalidate=86400'
   );
 }

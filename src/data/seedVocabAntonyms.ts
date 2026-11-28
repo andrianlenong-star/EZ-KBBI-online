@@ -1,5 +1,5 @@
-import type { DifficultyLevel, VocabularyEntry } from '../types/kamus';
-import { normalizeHeadword } from '../utils/vocabularyEngine';
+import type { DifficultyLevel, VocabularyEntry } from '../types/kamus.js';
+import { normalizeHeadword } from '../utils/vocabularyEngine.js';
 
 type AntRow = [
   headword: string,

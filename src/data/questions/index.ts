@@ -1,12 +1,12 @@
-import { GAME_01_TEBAK_ARTI_QUESTIONS } from './game01TebakArti';
-import { GAME_02_TEBAK_GAMBAR_QUESTIONS } from './game02TebakGambar';
-import { GAME_03_SINONIM_QUESTIONS } from './game03Sinonim';
-import { GAME_04_ANTONIM_QUESTIONS } from './game04Antonim';
-import { GAME_05_KATA_BAKU_QUESTIONS } from './game05KataBaku';
-import { GAME_06_SUSUN_HURUF_QUESTIONS } from './game06SusunHuruf';
-import { GAME_07_LENGKAPI_KALIMAT_QUESTIONS } from './game07LengkapiKalimat';
-import { GAME_08_TEBAK_PARAGRAF_QUESTIONS } from './game08TebakParagraf';
-import type { GameQuestionFull, GameType } from '../../types/kamus';
+import { GAME_01_TEBAK_ARTI_QUESTIONS } from './game01TebakArti.js';
+import { GAME_02_TEBAK_GAMBAR_QUESTIONS } from './game02TebakGambar.js';
+import { GAME_03_SINONIM_QUESTIONS } from './game03Sinonim.js';
+import { GAME_04_ANTONIM_QUESTIONS } from './game04Antonim.js';
+import { GAME_05_KATA_BAKU_QUESTIONS } from './game05KataBaku.js';
+import { GAME_06_SUSUN_HURUF_QUESTIONS } from './game06SusunHuruf.js';
+import { GAME_07_LENGKAPI_KALIMAT_QUESTIONS } from './game07LengkapiKalimat.js';
+import { GAME_08_TEBAK_PARAGRAF_QUESTIONS } from './game08TebakParagraf.js';
+import type { GameQuestionFull, GameType } from '../../types/kamus.js';
 
 export const ALL_SEED_GAME_QUESTIONS: GameQuestionFull[] = [
   ...GAME_01_TEBAK_ARTI_QUESTIONS,

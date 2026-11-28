@@ -1,6 +1,6 @@
-import type { LearningModuleContent } from '../types/kamus';
-import { SEED_LEARNING_A_TO_F } from './seedLearningMaterialsAtoF';
-import { SEED_LEARNING_G_TO_L } from './seedLearningMaterialsGtoL';
+import type { LearningModuleContent } from '../types/kamus.js';
+import { SEED_LEARNING_A_TO_F } from './seedLearningMaterialsAtoF.js';
+import { SEED_LEARNING_G_TO_L } from './seedLearningMaterialsGtoL.js';
 
 export const LEARNING_MODULE_CATALOG: Array<{
   code: LearningModuleContent['moduleCode'];

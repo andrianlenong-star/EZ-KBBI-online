@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { resolveUserRoleFromProfileRow } from '../src/utils/profileProgressEngine';
+import { resolveUserRoleFromProfileRow } from '../src/utils/profileProgressEngine.js';
 
 const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '';
 const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';

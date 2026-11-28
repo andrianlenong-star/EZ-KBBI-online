@@ -1034,7 +1034,7 @@ export default function App() {
     platformStatus.supabaseDatabaseConfigured &&
     !platformStatus.supabaseSchemaReady
       ? platformStatus.supabaseSchemaError ||
-        'Tabel basis data Supabase belum dibuat. Jalankan SQL pada /supabase/migrations/001_initial_schema.sql hingga 008_profile_progress_and_admin_column_alignment.sql.'
+        'Tabel basis data Supabase belum dibuat. Jalankan SQL pada /supabase/migrations/009_production_schema_completeness.sql di SQL Editor Supabase.'
       : null;
 
   const isAdminAuthorized = Boolean(

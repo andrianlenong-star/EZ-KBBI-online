@@ -256,17 +256,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [extStats, setExtStats] = useState<ExternalDictionaryStats | null>(null);
   const [extBusy, setExtBusy] = useState(false);
 
-  // Suggestion Inline Review/Edit State
-  const [editingSugId, setEditingSugId] = useState<string | null>(null);
-  const [sugWordEdit, setSugWordEdit] = useState('');
-  const [sugPosEdit, setSugPosEdit] = useState('Nomina (n)');
-  const [sugMeaningEdit, setSugMeaningEdit] = useState('');
-  const [sugExampleEdit, setSugExampleEdit] = useState('');
-  const [sugCatEdit, setSugCatEdit] = useState(categories[0]?.name || 'Kehidupan sehari-hari');
-  const [sugFilter, setSugFilter] = useState<'all' | 'pending_review' | 'approved' | 'rejected'>(
-    'all'
-  );
-
   const loadAdminData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
@@ -857,47 +846,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   };
 
-  const handleModerateSuggestion = async (
-    id: string,
-    status: 'pending_review' | 'approved' | 'rejected',
-    promoteToStatus: VerificationStatus | 'none' = 'none',
-    editedFields?: {
-      suggestedWord?: string;
-      partOfSpeech?: string;
-      proposedMeaning?: string;
-      exampleSentence?: string;
-      category?: string;
-    }
-  ) => {
-    setErrorMsg(null);
-    try {
-      await adminService.moderateSuggestion(
-        id,
-        {
-          status,
-          promoteToStatus,
-          promoteToDraft: promoteToStatus === 'draft',
-          ...editedFields,
-        },
-        authHeaders
-      );
-      setActionNotice(
-        promoteToStatus === 'verified' || promoteToStatus === 'published'
-          ? 'Usulan disetujui dan diterbitkan sebagai entri terverifikasi.'
-          : promoteToStatus === 'draft'
-            ? 'Usulan disetujui dan ditambahkan sebagai draf entri kamus.'
-            : status === 'rejected'
-              ? 'Usulan kata ditolak.'
-              : 'Perubahan usulan kata berhasil disimpan.'
-      );
-      setEditingSugId(null);
-      await loadAdminData();
-      onDictionaryChanged();
-    } catch (err) {
-      setErrorMsg((err as Error).message || 'Gagal memproses moderasi usulan kata.');
-    }
-  };
-
   const handleSaveExternalSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setExtBusy(true);
@@ -1185,7 +1133,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             ['learning', 'Modul Belajar'],
             ['games', 'Soal Permainan'],
             ['csv', 'Impor CSV'],
-            ['moderation', 'Moderasi, Pengguna & Pengaturan'],
+            ['moderation', 'Pengguna, XP & Pengaturan'],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -1238,7 +1186,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-950">
               <strong>Migrasi Bank Kosakata Belum Dijalankan:</strong> Tabel{' '}
               <code className="font-mono">vocabulary_entries</code> belum tersedia di database Supabase Anda. Angka di bawah menunjukkan kondisi riil database (0 entri). Jalankan file{' '}
-              <code className="font-mono">supabase/migrations/007_vocabulary_bank_and_auth_audit.sql</code> di Supabase SQL Editor untuk mengaktifkan penyimpanan permanen Bank Kosakata (Sinonim, Antonim, Peribahasa, Idiom).
+              <code className="font-mono">supabase/migrations/009_production_schema_completeness.sql</code> di Supabase SQL Editor untuk mengaktifkan penyimpanan permanen Bank Kosakata (Sinonim, Antonim, Peribahasa, Idiom).
             </div>
           )}
 
@@ -3541,258 +3489,40 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </div>
       )}
 
-      {/* TAB 7: MODERATION, USERS & SETTINGS */}
+      {/* TAB 7: USERS, XP & SETTINGS */}
       {tab === 'moderation' && analytics && (
         <div className="space-y-6">
-          <div className="grid gap-6 lg:grid-cols-2">
-            <section className="rounded-2xl border border-slate-200 bg-white p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-bold text-[#0F294A]">
-                  Moderasi &amp; Tinjauan Usulan Kata
-                </h2>
-                <select
-                  aria-label="Saring status usulan kata"
-                  value={sugFilter}
-                  onChange={(e) =>
-                    setSugFilter(
-                      e.target.value as 'all' | 'pending_review' | 'approved' | 'rejected'
-                    )
-                  }
-                  className="h-8 rounded-lg border border-slate-300 px-2.5 text-xs font-semibold"
-                >
-                  <option value="all">Semua Status</option>
-                  <option value="pending_review">Menunggu Tinjauan</option>
-                  <option value="approved">Disetujui</option>
-                  <option value="rejected">Ditolak</option>
-                </select>
-              </div>
-              {analytics.suggestions.length === 0 ? (
-                <p className="mt-3 text-sm text-slate-500">Belum ada usulan kata baru.</p>
-              ) : (
-                <ul className="mt-4 divide-y divide-slate-100">
-                  {analytics.suggestions
-                    .filter((sug) => {
-                      if (sugFilter === 'all') return true;
-                      if (sugFilter === 'pending_review') {
-                        return (
-                          sug.status === 'pending_review' ||
-                          sug.status === 'pending' ||
-                          sug.verificationStatus === 'pending_review'
-                        );
-                      }
-                      return sug.status === sugFilter || sug.verificationStatus === sugFilter;
-                    })
-                    .map((sug) => {
-                      const isPending =
-                        sug.status === 'pending' ||
-                        sug.status === 'pending_review' ||
-                        sug.verificationStatus === 'pending_review';
-                      const isEditing = editingSugId === sug.id;
-                      return (
-                        <li key={sug.id} className="space-y-2 py-3 text-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-semibold text-[#0F294A]">
-                                {sug.suggestedWord}
-                              </span>
-                              <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-xs text-slate-600">
-                                {sug.partOfSpeech}
-                              </span>
-                              <span className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-xs font-medium text-blue-800">
-                                {sug.sourceType === 'editorial' ? 'Redaksi' : 'Komunitas'}
-                              </span>
-                            </div>
-                            <span
-                              className={`text-xs font-semibold ${
-                                isPending
-                                  ? 'text-amber-700'
-                                  : sug.status === 'approved'
-                                    ? 'text-emerald-700'
-                                    : 'text-red-700'
-                              }`}
-                            >
-                              {sug.verificationStatus || sug.status}
-                            </span>
-                          </div>
+          <form
+            onSubmit={handleSaveSettings}
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6"
+          >
+            <h2 className="text-base font-bold text-[#0F294A]">Pengaturan Aplikasi</h2>
+            <div className="max-w-md">
+              <label htmlFor="set-ai-limit" className="block text-xs font-semibold text-slate-700">
+                Batas Permintaan AI Harian per Pengguna
+              </label>
+              <input
+                id="set-ai-limit"
+                type="number"
+                min={5}
+                max={500}
+                value={aiDailyLimit}
+                onChange={(e) => setAiDailyLimit(Number(e.target.value))}
+                className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm"
+              />
+            </div>
 
-                          {isEditing ? (
-                            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-                              <div className="grid gap-2 sm:grid-cols-2">
-                                <input
-                                  aria-label="Sunting kata usulan"
-                                  type="text"
-                                  value={sugWordEdit}
-                                  onChange={(e) => setSugWordEdit(e.target.value)}
-                                  className="h-9 rounded-lg border border-slate-300 bg-white px-2.5"
-                                />
-                                <input
-                                  aria-label="Sunting kelas kata usulan"
-                                  type="text"
-                                  value={sugPosEdit}
-                                  onChange={(e) => setSugPosEdit(e.target.value)}
-                                  className="h-9 rounded-lg border border-slate-300 bg-white px-2.5"
-                                />
-                              </div>
-                              <textarea
-                                aria-label="Sunting makna usulan"
-                                rows={2}
-                                value={sugMeaningEdit}
-                                onChange={(e) => setSugMeaningEdit(e.target.value)}
-                                className="w-full rounded-lg border border-slate-300 bg-white p-2"
-                              />
-                              <input
-                                aria-label="Sunting contoh kalimat"
-                                type="text"
-                                value={sugExampleEdit}
-                                onChange={(e) => setSugExampleEdit(e.target.value)}
-                                placeholder="Contoh kalimat..."
-                                className="h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5"
-                              />
-                              <select
-                                aria-label="Kategori entri"
-                                value={sugCatEdit}
-                                onChange={(e) => setSugCatEdit(e.target.value)}
-                                className="h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5"
-                              >
-                                {categories.map((c) => (
-                                  <option key={c.id} value={c.name}>
-                                    {c.name}
-                                  </option>
-                                ))}
-                                <option value="Kehidupan sehari-hari">Kehidupan sehari-hari</option>
-                              </select>
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleModerateSuggestion(sug.id, 'pending_review', 'none', {
-                                      suggestedWord: sugWordEdit,
-                                      partOfSpeech: sugPosEdit,
-                                      proposedMeaning: sugMeaningEdit,
-                                      exampleSentence: sugExampleEdit,
-                                    })
-                                  }
-                                  className="rounded-lg bg-[#0F294A] px-3 py-1.5 font-semibold text-white"
-                                >
-                                  Simpan Suntingan
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleModerateSuggestion(sug.id, 'approved', 'verified', {
-                                      suggestedWord: sugWordEdit,
-                                      partOfSpeech: sugPosEdit,
-                                      proposedMeaning: sugMeaningEdit,
-                                      exampleSentence: sugExampleEdit,
-                                      category: sugCatEdit,
-                                    })
-                                  }
-                                  className="rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white"
-                                >
-                                  Simpan &amp; Terbitkan Terverifikasi
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingSugId(null)}
-                                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700"
-                                >
-                                  Batal
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              <p className="text-xs text-slate-700">{sug.proposedMeaning}</p>
-                              {sug.exampleSentence && (
-                                <p className="text-xs italic text-slate-500">
-                                  &ldquo;{sug.exampleSentence}&rdquo;
-                                </p>
-                              )}
-                              {isPending && (
-                                <div className="flex flex-wrap gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingSugId(sug.id);
-                                      setSugWordEdit(sug.suggestedWord);
-                                      setSugPosEdit(sug.partOfSpeech || 'Nomina (n)');
-                                      setSugMeaningEdit(sug.proposedMeaning);
-                                      setSugExampleEdit(sug.exampleSentence || '');
-                                    }}
-                                    className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                                  >
-                                    Tinjau &amp; Sunting
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleModerateSuggestion(sug.id, 'approved', 'verified')
-                                    }
-                                    className="rounded-lg bg-emerald-700 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-800"
-                                  >
-                                    Setujui &amp; Verifikasi
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleModerateSuggestion(sug.id, 'approved', 'draft')
-                                    }
-                                    className="rounded-lg border border-emerald-200 px-3 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
-                                  >
-                                    Jadikan Draf
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleModerateSuggestion(sug.id, 'rejected', 'none')
-                                    }
-                                    className="rounded-lg border border-red-200 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
-                                  >
-                                    Tolak
-                                  </button>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </li>
-                      );
-                    })}
-                </ul>
-              )}
-            </section>
+            <p className="mt-1 text-xs text-slate-500">
+              Pencarian kamus utama terhubung langsung ke sumber kamus daring (fitur usulan kata pengguna dinonaktifkan).
+            </p>
 
-            <form
-              onSubmit={handleSaveSettings}
-              className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6"
+            <button
+              type="submit"
+              className="rounded-xl bg-[#0F294A] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#163A6B]"
             >
-              <h2 className="text-base font-bold text-[#0F294A]">Pengaturan Aplikasi</h2>
-              <div>
-                <label htmlFor="set-ai-limit" className="block text-xs font-semibold text-slate-700">
-                  Batas Permintaan AI Harian per Pengguna
-                </label>
-                <input
-                  id="set-ai-limit"
-                  type="number"
-                  min={5}
-                  max={500}
-                  value={aiDailyLimit}
-                  onChange={(e) => setAiDailyLimit(Number(e.target.value))}
-                  className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm"
-                />
-              </div>
-
-                <p className="mt-1 text-xs text-slate-500">
-                  Pencarian kamus utama terhubung langsung ke sumber kamus daring (fitur usulan kata pengguna dinonaktifkan).
-                </p>
-
-              <button
-                type="submit"
-                className="rounded-xl bg-[#0F294A] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#163A6B]"
-              >
-                Simpan Pengaturan
-              </button>
-            </form>
-          </div>
+              Simpan Pengaturan
+            </button>
+          </form>
 
           <section className="rounded-2xl border border-slate-200 bg-white p-6">
             <h2 className="text-base font-bold text-[#0F294A]">

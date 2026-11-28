@@ -374,7 +374,7 @@ export const VocabularyBankView: React.FC<VocabularyBankViewProps> = ({
 
         {storageMode === 'seed_pending_migration' && (
           <p className="mt-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-            Menampilkan koleksi editorial siap pakai (400 entri). Untuk menyimpan perubahan redaksi langsung ke Supabase, jalankan migrasi <code className="font-mono">007_vocabulary_bank_and_auth_audit.sql</code> di SQL Editor Supabase.
+            Menampilkan koleksi editorial siap pakai (400 entri). Untuk menyimpan perubahan redaksi langsung ke Supabase, jalankan migrasi <code className="font-mono">009_production_schema_completeness.sql</code> di SQL Editor Supabase.
           </p>
         )}
       </section>

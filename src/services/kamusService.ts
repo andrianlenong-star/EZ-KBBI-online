@@ -630,27 +630,6 @@ export const adminService = {
       headers: authHeaders,
     }),
 
-  moderateSuggestion: (
-    id: string,
-    payload: {
-      status?: 'pending_review' | 'approved' | 'rejected';
-      promoteToDraft?: boolean;
-      promoteToStatus?: VerificationStatus | 'none';
-      suggestedWord?: string;
-      partOfSpeech?: string;
-      proposedMeaning?: string;
-      exampleSentence?: string;
-      category?: string;
-      adminNotes?: string;
-    },
-    authHeaders: Record<string, string>
-  ) =>
-    apiRequest<{ suggestion: unknown }>(`/api/admin/suggestions/${id}`, {
-      method: 'PATCH',
-      body: payload,
-      headers: authHeaders,
-    }),
-
   updateUserRole: (
     userId: string,
     role: 'user' | 'moderator' | 'admin',

@@ -7,7 +7,7 @@ import type {
   GameSubmissionResult,
   GameType,
 } from '../types/kamus';
-import { validateQuestionAnswer } from './AnswerValidator';
+import { validateQuestionAnswer } from './AnswerValidator.js';
 
 export const POINTS_PER_CORRECT_ANSWER = 10;
 export const DEFAULT_QUESTIONS_PER_SESSION = 10;
