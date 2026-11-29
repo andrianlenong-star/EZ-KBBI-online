@@ -1,9 +1,10 @@
 -- ============================================================================
--- EduZone KAMUS — Incremental Migration 008
+-- EduZone KAMUS — Incremental Migration 008 (Audited & Hardened)
 -- Audit & Alignment: Profil Pengguna, Progres Belajar, Kolom user_profiles.admin,
 -- Tabel user_achievement / user_achievements, game_sessions.wrong_count,
--- user_search_history, dan Storage Bucket avatars.
--- Aman, idempoten, TIDAK menghapus tabel atau data lama.
+-- user_search_history, RLS & SECURITY DEFINER hardening, dan Storage Bucket avatars.
+-- Aman, idempoten, tahan urutan eksekusi (tanpa error 42P01),
+-- dan TIDAK menghapus tabel atau data lama.
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -39,11 +40,61 @@ ALTER TABLE public.user_profiles
   ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_role_check'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_role_check
+      CHECK (role IN ('user', 'moderator', 'admin')) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_xp_non_negative'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_xp_non_negative
+      CHECK (xp >= 0) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_level_min'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_level_min
+      CHECK (level >= 1) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_streak_non_negative'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_streak_non_negative
+      CHECK (streak_days >= 0) NOT VALID;
+  END IF;
+EXCEPTION WHEN duplicate_object THEN
+  NULL;
+END $$;
+
 ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
 
--- Pastikan is_admin() memeriksa baik kolom role maupun kolom admin (text)
+-- Pastikan is_admin() memeriksa role & kolom admin (text) dengan search_path terkunci
 CREATE OR REPLACE FUNCTION public.is_admin()
-RETURNS BOOLEAN AS $$
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public, pg_temp
+AS $$
   SELECT EXISTS (
     SELECT 1 FROM public.user_profiles
     WHERE id = auth.uid()
@@ -52,37 +103,56 @@ RETURNS BOOLEAN AS $$
         OR LOWER(COALESCE(admin, '')) IN ('admin', 'true', '1', 'yes', 'ya', 'superadmin')
       )
   );
-$$ LANGUAGE sql SECURITY DEFINER STABLE;
+$$;
 
--- Lindungi kolom sensitif (role, admin, xp, level, streak_days, last_active_date)
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
+
+-- Lindungi kolom sensitif (id, created_at, role, admin, xp, level, streak_days, last_active_date)
 -- agar pengguna non-admin tidak dapat melakukan self-escalation dari frontend
 CREATE OR REPLACE FUNCTION public.protect_profile_privileged_fields()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 BEGIN
-  IF NOT public.is_admin() AND auth.role() <> 'service_role' THEN
-    IF NEW.role IS DISTINCT FROM OLD.role
-       OR NEW.admin IS DISTINCT FROM OLD.admin
-       OR NEW.xp IS DISTINCT FROM OLD.xp
-       OR NEW.level IS DISTINCT FROM OLD.level
-       OR NEW.streak_days IS DISTINCT FROM OLD.streak_days
-       OR NEW.last_active_date IS DISTINCT FROM OLD.last_active_date THEN
-      RAISE EXCEPTION 'Unauthorized modification of protected user profile attributes';
-    END IF;
+  IF current_user IN ('postgres', 'supabase_admin', 'service_role')
+     OR COALESCE(auth.role(), '') = 'service_role'
+     OR public.is_admin() THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR NEW.role IS DISTINCT FROM OLD.role
+     OR NEW.admin IS DISTINCT FROM OLD.admin
+     OR NEW.xp IS DISTINCT FROM OLD.xp
+     OR NEW.level IS DISTINCT FROM OLD.level
+     OR NEW.streak_days IS DISTINCT FROM OLD.streak_days
+     OR NEW.last_active_date IS DISTINCT FROM OLD.last_active_date THEN
+    RAISE EXCEPTION 'Unauthorized modification of protected user profile attributes';
   END IF;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+REVOKE ALL ON FUNCTION public.protect_profile_privileged_fields() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS trg_protect_profile_fields ON public.user_profiles;
 CREATE TRIGGER trg_protect_profile_fields
   BEFORE UPDATE ON public.user_profiles
   FOR EACH ROW EXECUTE FUNCTION public.protect_profile_privileged_fields();
 
--- Pastikan trigger handle_new_user menyimpan Nama Tampilan dari metadata pendaftaran
+-- Pastikan trigger handle_new_user menyimpan Nama Tampilan & Jenjang Pendidikan dari metadata pendaftaran
 CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 BEGIN
-  INSERT INTO public.user_profiles (id, display_name, role)
+  INSERT INTO public.user_profiles (id, display_name, education_level, role)
   VALUES (
     NEW.id,
     COALESCE(
@@ -91,12 +161,18 @@ BEGIN
       SPLIT_PART(NEW.email, '@', 1),
       'Pembelajar Bahasa'
     ),
+    COALESCE(
+      NULLIF(TRIM(NEW.raw_user_meta_data->>'education_level'), ''),
+      'Umum'
+    ),
     'user'
   )
   ON CONFLICT (id) DO NOTHING;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+REVOKE ALL ON FUNCTION public.handle_new_user() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
@@ -116,24 +192,31 @@ CREATE POLICY "Users update own non-privileged profile"
   USING (auth.uid() = id)
   WITH CHECK (auth.uid() = id);
 
+REVOKE ALL ON public.user_profiles FROM anon;
+GRANT SELECT, UPDATE ON public.user_profiles TO authenticated;
+GRANT ALL ON public.user_profiles TO service_role;
+
 -- ============================================================================
--- 2. PENYELARASAN game_sessions (wrong_count & RLS)
+-- 2. PENYELARASAN game_sessions (wrong_count & RLS — GUARDED anti-42P01)
 -- ============================================================================
-ALTER TABLE public.game_sessions
-  ADD COLUMN IF NOT EXISTS wrong_count INTEGER NOT NULL DEFAULT 0;
-
-UPDATE public.game_sessions
-SET wrong_count = GREATEST(0, COALESCE(total_questions, 0) - COALESCE(correct_count, 0))
-WHERE wrong_count = 0
-  AND COALESCE(total_questions, 0) > COALESCE(correct_count, 0);
-
-ALTER TABLE public.game_sessions ENABLE ROW LEVEL SECURITY;
-
-DROP POLICY IF EXISTS "Users read own game sessions" ON public.game_sessions;
-CREATE POLICY "Users read own game sessions"
-  ON public.game_sessions
-  FOR SELECT
-  USING (auth.uid() = user_id OR public.is_admin());
+DO $$
+BEGIN
+  IF to_regclass('public.game_sessions') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.game_sessions ADD COLUMN IF NOT EXISTS wrong_count INTEGER NOT NULL DEFAULT 0';
+    EXECUTE '
+      UPDATE public.game_sessions
+      SET wrong_count = GREATEST(0, COALESCE(total_questions, 0) - COALESCE(correct_count, 0))
+      WHERE wrong_count = 0
+        AND COALESCE(total_questions, 0) > COALESCE(correct_count, 0)
+    ';
+    EXECUTE 'ALTER TABLE public.game_sessions ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Users read own game sessions" ON public.game_sessions';
+    EXECUTE 'CREATE POLICY "Users read own game sessions" ON public.game_sessions FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
+    EXECUTE 'REVOKE ALL ON public.game_sessions FROM anon';
+    EXECUTE 'GRANT SELECT ON public.game_sessions TO authenticated';
+    EXECUTE 'GRANT ALL ON public.game_sessions TO service_role';
+  END IF;
+END $$;
 
 -- ============================================================================
 -- 3. KOMPATIBILITAS & RLS TABEL user_achievement / user_achievements
@@ -159,12 +242,19 @@ BEGIN
     EXECUTE 'DROP POLICY IF EXISTS "Users read own user_achievement" ON public.user_achievement';
     EXECUTE 'CREATE POLICY "Users read own user_achievement" ON public.user_achievement FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
     EXECUTE 'CREATE INDEX IF NOT EXISTS idx_user_achievement_user ON public.user_achievement(user_id, awarded_at DESC)';
+    EXECUTE 'REVOKE ALL ON public.user_achievement FROM anon';
+    EXECUTE 'GRANT SELECT ON public.user_achievement TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_achievement TO service_role';
   END IF;
 
   IF to_regclass('public.user_achievements') IS NOT NULL THEN
     EXECUTE 'ALTER TABLE public.user_achievements ENABLE ROW LEVEL SECURITY';
     EXECUTE 'DROP POLICY IF EXISTS "Users read own user_achievements" ON public.user_achievements';
+    EXECUTE 'DROP POLICY IF EXISTS "Users read own achievements" ON public.user_achievements';
     EXECUTE 'CREATE POLICY "Users read own user_achievements" ON public.user_achievements FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
+    EXECUTE 'REVOKE ALL ON public.user_achievements FROM anon';
+    EXECUTE 'GRANT SELECT ON public.user_achievements TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_achievements TO service_role';
   END IF;
 END $$;
 
@@ -191,28 +281,41 @@ CREATE POLICY "Users manage own search history"
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
 
-ALTER TABLE public.user_learning_progress ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "Users manage own learning progress" ON public.user_learning_progress;
-CREATE POLICY "Users manage own learning progress"
-  ON public.user_learning_progress
-  FOR ALL
-  USING (auth.uid() = user_id)
-  WITH CHECK (auth.uid() = user_id);
+REVOKE ALL ON public.user_search_history FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_search_history TO authenticated;
+GRANT ALL ON public.user_search_history TO service_role;
 
-ALTER TABLE public.user_favorites ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "Users manage own favorites" ON public.user_favorites;
-CREATE POLICY "Users manage own favorites"
-  ON public.user_favorites
-  FOR ALL
-  USING (auth.uid() = user_id)
-  WITH CHECK (auth.uid() = user_id);
+DO $$
+BEGIN
+  IF to_regclass('public.user_learning_progress') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.user_learning_progress ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Users manage own learning progress" ON public.user_learning_progress';
+    EXECUTE 'CREATE POLICY "Users manage own learning progress" ON public.user_learning_progress FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)';
+    EXECUTE 'REVOKE ALL ON public.user_learning_progress FROM anon';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_learning_progress TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_learning_progress TO service_role';
+  END IF;
 
-ALTER TABLE public.ai_conversations ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "Users read own AI conversations" ON public.ai_conversations;
-CREATE POLICY "Users read own AI conversations"
-  ON public.ai_conversations
-  FOR SELECT
-  USING (auth.uid() = user_id OR public.is_admin());
+  IF to_regclass('public.user_favorites') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.user_favorites ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Users manage own favorites" ON public.user_favorites';
+    EXECUTE 'CREATE POLICY "Users manage own favorites" ON public.user_favorites FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)';
+    EXECUTE 'REVOKE ALL ON public.user_favorites FROM anon';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_favorites TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_favorites TO service_role';
+  END IF;
+
+  IF to_regclass('public.ai_conversations') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.ai_conversations ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Users read own AI conversations" ON public.ai_conversations';
+    EXECUTE 'CREATE POLICY "Users read own AI conversations" ON public.ai_conversations FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Users manage own AI conversations" ON public.ai_conversations';
+    EXECUTE 'CREATE POLICY "Users manage own AI conversations" ON public.ai_conversations FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)';
+    EXECUTE 'REVOKE ALL ON public.ai_conversations FROM anon';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.ai_conversations TO authenticated';
+    EXECUTE 'GRANT ALL ON public.ai_conversations TO service_role';
+  END IF;
+END $$;
 
 -- ============================================================================
 -- 5. SUPABASE STORAGE BUCKET UNTUK FOTO PROFIL (avatars)
@@ -225,7 +328,10 @@ VALUES (
   2097152,
   ARRAY['image/jpeg', 'image/png', 'image/webp']
 )
-ON CONFLICT (id) DO NOTHING;
+ON CONFLICT (id) DO UPDATE SET
+  public = TRUE,
+  file_size_limit = 2097152,
+  allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp'];
 
 DROP POLICY IF EXISTS "Public read avatars bucket" ON storage.objects;
 CREATE POLICY "Public read avatars bucket"
@@ -239,6 +345,7 @@ CREATE POLICY "Users upload own avatar"
   FOR INSERT
   WITH CHECK (
     bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
     AND auth.uid()::text = (storage.foldername(name))[1]
   );
 
@@ -248,6 +355,12 @@ CREATE POLICY "Users update own avatar"
   FOR UPDATE
   USING (
     bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
+    AND auth.uid()::text = (storage.foldername(name))[1]
+  )
+  WITH CHECK (
+    bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
     AND auth.uid()::text = (storage.foldername(name))[1]
   );
 
@@ -257,5 +370,6 @@ CREATE POLICY "Users delete own avatar"
   FOR DELETE
   USING (
     bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
     AND auth.uid()::text = (storage.foldername(name))[1]
   );

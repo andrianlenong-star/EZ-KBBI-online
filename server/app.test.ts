@@ -194,3 +194,56 @@ test('formatHttpErrorMessage returns distinct Bahasa Indonesia diagnostics for s
   assert.match(formatHttpErrorMessage(503), /tidak tersedia/i);
   assert.equal(formatHttpErrorMessage(404, 'Kata tidak ditemukan'), 'Kata tidak ditemukan');
 });
+
+test('Word suggestions routes return 410 Gone and game questions omit correctAnswer', async () => {
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Public word suggestion endpoint disabled
+    const pubSug = await fetch(`${base}/api/words/suggestions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ suggestedWord: 'uji' }),
+    });
+    assert.equal(pubSug.status, 410);
+
+    // Admin suggestion moderation disabled (410 Gone with dev admin token)
+    const devAdminRes = await fetch(`${base}/api/dev/admin-session`, { method: 'POST' });
+    assert.equal(devAdminRes.status, 200);
+    const { token } = (await devAdminRes.json()) as { token: string };
+    const adminSug = await fetch(`${base}/api/admin/suggestions/test-id`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Dev-Admin-Token': token },
+      body: JSON.stringify({ status: 'approved' }),
+    });
+    assert.equal(adminSug.status, 410);
+
+    // Public game questions do NOT expose correctAnswer
+    const qRes = await fetch(`${base}/api/games/questions?gameType=tebak_arti&difficulty=Pemula`);
+    assert.equal(qRes.status, 200);
+    const qJson = (await qRes.json()) as {
+      questions: Array<Record<string, unknown>>;
+    };
+    assert.ok(qJson.questions.length > 0);
+    for (const q of qJson.questions) {
+      assert.equal('correctAnswer' in q, false, 'Public question payload must not leak correctAnswer');
+    }
+
+    // Profile & XP reset flow in local dev mode
+    const profRes = await fetch(`${base}/api/profile`);
+    assert.equal(profRes.status, 200);
+    const resetRes = await fetch(`${base}/api/profile/reset-xp`, { method: 'POST' });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as { ok: boolean; profile: { xp: number; level: number } };
+    assert.equal(resetJson.ok, true);
+    assert.equal(resetJson.profile.xp, 0);
+    assert.equal(resetJson.profile.level, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

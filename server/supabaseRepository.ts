@@ -39,6 +39,7 @@ import type {
   VocabularyRelationItem,
   WordCategory,
   WordEntry,
+  WordSuggestionItem,
 } from '../src/types/kamus.js';
 import type { ExternalCacheMetadataStore } from './dictionary/dictionaryCache.js';
 

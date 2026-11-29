@@ -3,8 +3,9 @@
 --
 -- Aman dijalankan langsung pada database Supabase baru maupun database lama.
 -- Tidak pernah menjalankan DROP TABLE atau TRUNCATE sehingga data lama tetap aman.
--- Menyelesaikan error 42P01 (relation "public.user_profiles" does not exist)
--- dan melengkapi seluruh tabel, kolom, fungsi, trigger, RLS, dan Storage bucket.
+-- Mempertahankan arsitektur kamus online (tanpa membangun ulang tabel kamus lokal
+-- utama atau fitur usulan kata baru) serta melengkapi seluruh tabel aktif, kolom,
+-- fungsi SECURITY DEFINER aman, trigger, RLS, hak akses peran, dan Storage bucket.
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -14,12 +15,17 @@ CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 -- 1. FUNGSI DASAR TIMESTAMP
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.handle_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
 BEGIN
   NEW.updated_at = NOW();
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+REVOKE ALL ON FUNCTION public.handle_updated_at() FROM PUBLIC, anon, authenticated;
 
 -- ============================================================================
 -- 2. PROFIL PENGGUNA & KEAMANAN ROLE / ADMIN
@@ -55,18 +61,55 @@ ALTER TABLE public.user_profiles
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'user_profiles_role_check'
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_role_check'
   ) THEN
     ALTER TABLE public.user_profiles
       ADD CONSTRAINT user_profiles_role_check
-      CHECK (role IN ('user', 'moderator', 'admin'));
+      CHECK (role IN ('user', 'moderator', 'admin')) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_xp_non_negative'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_xp_non_negative
+      CHECK (xp >= 0) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_level_min'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_level_min
+      CHECK (level >= 1) NOT VALID;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.user_profiles'::regclass
+      AND conname = 'user_profiles_streak_non_negative'
+  ) THEN
+    ALTER TABLE public.user_profiles
+      ADD CONSTRAINT user_profiles_streak_non_negative
+      CHECK (streak_days >= 0) NOT VALID;
   END IF;
 EXCEPTION WHEN duplicate_object THEN
   NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION public.is_admin()
-RETURNS BOOLEAN AS $$
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = public, pg_temp
+AS $$
   SELECT EXISTS (
     SELECT 1 FROM public.user_profiles
     WHERE id = auth.uid()
@@ -75,24 +118,39 @@ RETURNS BOOLEAN AS $$
         OR LOWER(COALESCE(admin, '')) IN ('admin', 'true', '1', 'yes', 'ya', 'superadmin')
       )
   );
-$$ LANGUAGE sql SECURITY DEFINER STABLE;
+$$;
+
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
 
 CREATE OR REPLACE FUNCTION public.protect_profile_privileged_fields()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 BEGIN
-  IF NOT public.is_admin() AND auth.role() <> 'service_role' THEN
-    IF NEW.role IS DISTINCT FROM OLD.role
-       OR NEW.admin IS DISTINCT FROM OLD.admin
-       OR NEW.xp IS DISTINCT FROM OLD.xp
-       OR NEW.level IS DISTINCT FROM OLD.level
-       OR NEW.streak_days IS DISTINCT FROM OLD.streak_days
-       OR NEW.last_active_date IS DISTINCT FROM OLD.last_active_date THEN
-      RAISE EXCEPTION 'Unauthorized modification of protected user profile attributes';
-    END IF;
+  IF current_user IN ('postgres', 'supabase_admin', 'service_role')
+     OR COALESCE(auth.role(), '') = 'service_role'
+     OR public.is_admin() THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR NEW.role IS DISTINCT FROM OLD.role
+     OR NEW.admin IS DISTINCT FROM OLD.admin
+     OR NEW.xp IS DISTINCT FROM OLD.xp
+     OR NEW.level IS DISTINCT FROM OLD.level
+     OR NEW.streak_days IS DISTINCT FROM OLD.streak_days
+     OR NEW.last_active_date IS DISTINCT FROM OLD.last_active_date THEN
+    RAISE EXCEPTION 'Unauthorized modification of protected user profile attributes';
   END IF;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+REVOKE ALL ON FUNCTION public.protect_profile_privileged_fields() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.user_profiles;
 CREATE TRIGGER trg_profiles_updated_at
@@ -105,9 +163,13 @@ CREATE TRIGGER trg_protect_profile_fields
   FOR EACH ROW EXECUTE FUNCTION public.protect_profile_privileged_fields();
 
 CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 BEGIN
-  INSERT INTO public.user_profiles (id, display_name, role)
+  INSERT INTO public.user_profiles (id, display_name, education_level, role)
   VALUES (
     NEW.id,
     COALESCE(
@@ -116,12 +178,18 @@ BEGIN
       SPLIT_PART(NEW.email, '@', 1),
       'Pembelajar Bahasa'
     ),
+    COALESCE(
+      NULLIF(TRIM(NEW.raw_user_meta_data->>'education_level'), ''),
+      'Umum'
+    ),
     'user'
   )
   ON CONFLICT (id) DO NOTHING;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+REVOKE ALL ON FUNCTION public.handle_new_user() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
@@ -129,7 +197,10 @@ CREATE TRIGGER on_auth_user_created
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
 -- ============================================================================
--- 3. TABEL KAMUS UTAMA
+-- 3. TOPIK PEMANTIK PENCARIAN & METADATA CACHE KAMUS DARING (ONLINE-FIRST)
+-- (Tidak membuat tabel words/word_definitions/word_relations/word_examples/
+--  word_etymologies/daily_words pada database baru; jika tabel lama sudah ada,
+--  tabel tetap dipertahankan utuh & hanya diamankan RLS-nya)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.word_categories (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -140,119 +211,91 @@ CREATE TABLE IF NOT EXISTS public.word_categories (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS public.words (
+CREATE TABLE IF NOT EXISTS public.external_dictionary_cache (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word TEXT NOT NULL,
-  slug TEXT NOT NULL UNIQUE,
-  pronunciation TEXT NOT NULL DEFAULT '',
-  syllables TEXT NOT NULL DEFAULT '',
-  audio_url TEXT,
-  part_of_speech TEXT NOT NULL DEFAULT 'Nomina (n)',
-  root_word TEXT,
-  derived_words TEXT[] NOT NULL DEFAULT '{}',
-  idioms TEXT[] NOT NULL DEFAULT '{}',
-  figurative_meanings TEXT[] NOT NULL DEFAULT '{}',
-  category_id UUID REFERENCES public.word_categories(id) ON DELETE SET NULL,
-  category_name TEXT NOT NULL DEFAULT 'Umum',
-  source_name TEXT NOT NULL DEFAULT 'Tim Redaksi EduZone KAMUS',
-  source_type TEXT NOT NULL DEFAULT 'editorial',
-  verification_status TEXT NOT NULL DEFAULT 'draft',
-  is_standard BOOLEAN NOT NULL DEFAULT TRUE,
-  non_standard_forms TEXT[] NOT NULL DEFAULT '{}',
-  search_count INTEGER NOT NULL DEFAULT 0,
-  source_url TEXT,
-  retrieved_at TIMESTAMPTZ,
-  license_info TEXT,
-  created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  provider_name TEXT NOT NULL,
+  word_slug TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  retrieved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  cache_status TEXT NOT NULL CHECK (cache_status IN ('hit', 'not_found', 'expired', 'error')),
+  license_permission TEXT NOT NULL DEFAULT 'lookup_only' CHECK (license_permission IN ('lookup_only', 'permitted_import')),
+  UNIQUE (provider_name, word_slug)
 );
+CREATE INDEX IF NOT EXISTS idx_external_cache_lookup
+  ON public.external_dictionary_cache(provider_name, word_slug);
+CREATE INDEX IF NOT EXISTS idx_external_cache_expires
+  ON public.external_dictionary_cache(expires_at);
 
-ALTER TABLE public.words
-  ADD COLUMN IF NOT EXISTS source_url TEXT,
-  ADD COLUMN IF NOT EXISTS retrieved_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS license_info TEXT;
-
-ALTER TABLE public.words DROP CONSTRAINT IF EXISTS words_source_type_check;
+-- Pengamanan opsional untuk tabel kamus lama HANYA jika tabel tersebut sudah ada
 DO $$
 BEGIN
-  ALTER TABLE public.words
-    ADD CONSTRAINT words_source_type_check
-    CHECK (source_type IN ('verified_dictionary', 'editorial', 'community_reviewed', 'ai_generated'));
-EXCEPTION WHEN duplicate_object THEN
-  NULL;
+  IF to_regclass('public.words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.words ADD COLUMN IF NOT EXISTS source_url TEXT, ADD COLUMN IF NOT EXISTS retrieved_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS license_info TEXT';
+    EXECUTE 'ALTER TABLE public.words ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read published words" ON public.words';
+    EXECUTE 'CREATE POLICY "Public read published words" ON public.words FOR SELECT USING (verification_status IN (''verified'', ''published'') OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage words" ON public.words';
+    EXECUTE 'CREATE POLICY "Admin manage words" ON public.words FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.increment_word_search_count(target_word_id UUID)
+      RETURNS VOID
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = public, pg_temp
+      AS $inner$
+      BEGIN
+        UPDATE public.words
+        SET search_count = search_count + 1
+        WHERE id = target_word_id;
+      END;
+      $inner$;
+    $fn$;
+    EXECUTE 'REVOKE ALL ON FUNCTION public.increment_word_search_count(UUID) FROM PUBLIC, anon';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.increment_word_search_count(UUID) TO authenticated, service_role';
+  END IF;
+
+  IF to_regclass('public.word_definitions') IS NOT NULL AND to_regclass('public.words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.word_definitions ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read definitions of published words" ON public.word_definitions';
+    EXECUTE 'CREATE POLICY "Public read definitions of published words" ON public.word_definitions FOR SELECT USING (EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN (''verified'', ''published'')) OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage definitions" ON public.word_definitions';
+    EXECUTE 'CREATE POLICY "Admin manage definitions" ON public.word_definitions FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+  END IF;
+
+  IF to_regclass('public.word_relations') IS NOT NULL AND to_regclass('public.words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.word_relations ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read relations of published words" ON public.word_relations';
+    EXECUTE 'CREATE POLICY "Public read relations of published words" ON public.word_relations FOR SELECT USING (EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN (''verified'', ''published'')) OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage relations" ON public.word_relations';
+    EXECUTE 'CREATE POLICY "Admin manage relations" ON public.word_relations FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+  END IF;
+
+  IF to_regclass('public.word_examples') IS NOT NULL AND to_regclass('public.words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.word_examples ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read examples of published words" ON public.word_examples';
+    EXECUTE 'CREATE POLICY "Public read examples of published words" ON public.word_examples FOR SELECT USING (EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN (''verified'', ''published'')) OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage examples" ON public.word_examples';
+    EXECUTE 'CREATE POLICY "Admin manage examples" ON public.word_examples FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+  END IF;
+
+  IF to_regclass('public.word_etymologies') IS NOT NULL AND to_regclass('public.words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.word_etymologies ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read etymologies of published words" ON public.word_etymologies';
+    EXECUTE 'CREATE POLICY "Public read etymologies of published words" ON public.word_etymologies FOR SELECT USING (EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN (''verified'', ''published'')) OR public.is_admin())';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage etymologies" ON public.word_etymologies';
+    EXECUTE 'CREATE POLICY "Admin manage etymologies" ON public.word_etymologies FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+  END IF;
+
+  IF to_regclass('public.daily_words') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.daily_words ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Public read daily words" ON public.daily_words';
+    EXECUTE 'CREATE POLICY "Public read daily words" ON public.daily_words FOR SELECT USING (TRUE)';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage daily words" ON public.daily_words';
+    EXECUTE 'CREATE POLICY "Admin manage daily words" ON public.daily_words FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+  END IF;
 END $$;
-
-CREATE INDEX IF NOT EXISTS idx_words_slug ON public.words(slug);
-CREATE INDEX IF NOT EXISTS idx_words_word_lower ON public.words(LOWER(word));
-CREATE INDEX IF NOT EXISTS idx_words_trgm ON public.words USING gin (word gin_trgm_ops);
-CREATE INDEX IF NOT EXISTS idx_words_status ON public.words(verification_status);
-CREATE INDEX IF NOT EXISTS idx_words_category ON public.words(category_name);
-
-DROP TRIGGER IF EXISTS trg_words_updated_at ON public.words;
-CREATE TRIGGER trg_words_updated_at
-  BEFORE UPDATE ON public.words
-  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
-
-CREATE OR REPLACE FUNCTION public.increment_word_search_count(target_word_id UUID)
-RETURNS VOID AS $$
-BEGIN
-  UPDATE public.words
-  SET search_count = search_count + 1
-  WHERE id = target_word_id;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
-
-CREATE TABLE IF NOT EXISTS public.word_definitions (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word_id UUID NOT NULL REFERENCES public.words(id) ON DELETE CASCADE,
-  definition_order INTEGER NOT NULL DEFAULT 1,
-  part_of_speech TEXT NOT NULL,
-  definition_text TEXT NOT NULL,
-  usage_label TEXT,
-  source_attribution TEXT NOT NULL DEFAULT 'Tim Redaksi EduZone KAMUS',
-  is_verified BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_word_definitions_word_id ON public.word_definitions(word_id);
-
-CREATE TABLE IF NOT EXISTS public.word_relations (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word_id UUID NOT NULL REFERENCES public.words(id) ON DELETE CASCADE,
-  relation_type TEXT NOT NULL CHECK (relation_type IN ('synonym', 'antonym', 'related', 'derived')),
-  target_word TEXT NOT NULL,
-  target_slug TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE(word_id, relation_type, target_word)
-);
-CREATE INDEX IF NOT EXISTS idx_word_relations_word_id ON public.word_relations(word_id);
-
-CREATE TABLE IF NOT EXISTS public.word_examples (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word_id UUID NOT NULL REFERENCES public.words(id) ON DELETE CASCADE,
-  sentence TEXT NOT NULL,
-  context_label TEXT NOT NULL DEFAULT 'Umum',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_word_examples_word_id ON public.word_examples(word_id);
-
-CREATE TABLE IF NOT EXISTS public.word_etymologies (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word_id UUID NOT NULL UNIQUE REFERENCES public.words(id) ON DELETE CASCADE,
-  origin_language TEXT NOT NULL,
-  root_form TEXT NOT NULL,
-  historical_note TEXT NOT NULL,
-  source_note TEXT NOT NULL DEFAULT 'Catatan Etimologi EduZone',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS public.daily_words (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  word_id UUID NOT NULL REFERENCES public.words(id) ON DELETE CASCADE,
-  featured_date DATE NOT NULL UNIQUE,
-  editorial_highlight TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
 
 -- ============================================================================
 -- 4. PEMBELAJARAN A-L
@@ -308,24 +351,32 @@ CREATE TABLE IF NOT EXISTS public.game_categories (
   has_timer BOOLEAN NOT NULL DEFAULT FALSE,
   timer_seconds INTEGER NOT NULL DEFAULT 0 CHECK (timer_seconds >= 0),
   questions_per_session INTEGER NOT NULL DEFAULT 10 CHECK (questions_per_session BETWEEN 1 AND 50),
+  points_per_correct INTEGER NOT NULL DEFAULT 10,
+  max_score INTEGER NOT NULL DEFAULT 100,
   supports_difficulty BOOLEAN NOT NULL DEFAULT TRUE,
+  gameplay_mode TEXT NOT NULL DEFAULT 'multiple_choice',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   display_order INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.game_categories
+  ADD COLUMN IF NOT EXISTS points_per_correct INTEGER NOT NULL DEFAULT 10,
+  ADD COLUMN IF NOT EXISTS max_score INTEGER NOT NULL DEFAULT 100,
+  ADD COLUMN IF NOT EXISTS gameplay_mode TEXT NOT NULL DEFAULT 'multiple_choice';
+
 INSERT INTO public.game_categories (
-  game_type, title, subtitle, instructions, has_timer, timer_seconds, questions_per_session, supports_difficulty, display_order
+  game_type, title, subtitle, instructions, has_timer, timer_seconds, questions_per_session, points_per_correct, max_score, supports_difficulty, gameplay_mode, display_order
 ) VALUES
-  ('tebak_arti', 'Tebak Arti Kata', 'Uji pemahaman makna kosakata populer dan akademik Bahasa Indonesia.', 'Pilih definisi yang paling tepat untuk setiap kata yang muncul dalam batas waktu 90 detik.', TRUE, 90, 10, TRUE, 1),
-  ('tebak_gambar', 'Tebak Kata dari Gambar', 'Kenali kosakata Bahasa Indonesia yang tepat berdasarkan ilustrasi visual.', 'Amati setiap ilustrasi dengan cermat, lalu pilih kosakata Bahasa Indonesia yang paling sesuai.', FALSE, 0, 10, FALSE, 2),
-  ('sinonim_challenge', 'Sinonim Challenge', 'Temukan padanan kata dengan makna yang paling tepat sesuai konteks.', 'Pilih kata yang memiliki persamaan makna terdekat sebelum batas waktu 75 detik berakhir.', TRUE, 75, 10, TRUE, 3),
-  ('antonim_challenge', 'Antonim Challenge', 'Tentukan lawan kata yang akurat dengan memperhatikan kelas kata dan konteks.', 'Pilih kata yang berlawanan makna secara tepat dalam waktu 75 detik.', TRUE, 75, 10, TRUE, 4),
-  ('kata_baku', 'Kata Baku Challenge', 'Bedakan ejaan standar resmi Bahasa Indonesia dari bentuk tidak baku.', 'Pilih bentuk penulisan kata baku sesuai kaidah resmi dalam batas waktu 75 detik.', TRUE, 75, 10, TRUE, 5),
-  ('susun_huruf', 'Susun Huruf', 'Rangkai huruf acak menjadi kata Bahasa Indonesia yang utuh dan bermakna.', 'Susun ubin huruf yang tersedia melalui klik, seret-lepas, atau papan ketik untuk membentuk kata yang tepat.', FALSE, 0, 10, FALSE, 6),
-  ('lengkapi_kalimat', 'Lengkapi Kalimat', 'Pilih diksi paling tepat untuk melengkapi bagian rumpang dalam kalimat.', 'Baca kalimat secara menyeluruh dan pilih kata yang membuat kalimat padu, logis, dan sesuai kaidah.', FALSE, 0, 10, FALSE, 7),
-  ('tebak_paragraf', 'Tebak Makna dalam Paragraf', 'Tafsirkan arti kata yang disorot berdasarkan konteks paragraf bacaan utuh.', 'Baca paragraf singkat dengan saksama, amati kata yang disorot, lalu pilih makna kontekstual yang paling akurat.', FALSE, 0, 10, FALSE, 8)
+  ('tebak_arti', 'Tebak Arti Kata', 'Uji pemahaman makna kosakata populer dan akademik Bahasa Indonesia.', 'Pilih definisi yang paling tepat untuk setiap kata yang muncul dalam batas waktu 90 detik.', TRUE, 90, 10, 10, 100, TRUE, 'multiple_choice', 1),
+  ('tebak_gambar', 'Tebak Kata dari Gambar', 'Kenali kosakata Bahasa Indonesia yang tepat berdasarkan ilustrasi visual.', 'Amati setiap ilustrasi dengan cermat, lalu pilih kosakata Bahasa Indonesia yang paling sesuai.', FALSE, 0, 10, 10, 100, FALSE, 'image_choice', 2),
+  ('sinonim_challenge', 'Sinonim Challenge', 'Temukan padanan kata dengan makna yang paling tepat sesuai konteks.', 'Pilih kata yang memiliki persamaan makna terdekat sebelum batas waktu 75 detik berakhir.', TRUE, 75, 10, 10, 100, TRUE, 'multiple_choice', 3),
+  ('antonim_challenge', 'Antonim Challenge', 'Tentukan lawan kata yang akurat dengan memperhatikan kelas kata dan konteks.', 'Pilih kata yang berlawanan makna secara tepat dalam waktu 75 detik.', TRUE, 75, 10, 10, 100, TRUE, 'multiple_choice', 4),
+  ('kata_baku', 'Kata Baku Challenge', 'Bedakan ejaan standar resmi Bahasa Indonesia dari bentuk tidak baku.', 'Pilih bentuk penulisan kata baku sesuai kaidah resmi dalam batas waktu 75 detik.', TRUE, 75, 10, 10, 100, TRUE, 'multiple_choice', 5),
+  ('susun_huruf', 'Susun Huruf', 'Rangkai huruf acak menjadi kata Bahasa Indonesia yang utuh dan bermakna.', 'Susun ubin huruf yang tersedia melalui klik, seret-lepas, atau papan ketik untuk membentuk kata yang tepat.', FALSE, 0, 10, 10, 100, FALSE, 'word_builder', 6),
+  ('lengkapi_kalimat', 'Lengkapi Kalimat', 'Pilih diksi paling tepat untuk melengkapi bagian rumpang dalam kalimat.', 'Baca kalimat secara menyeluruh dan pilih kata yang membuat kalimat padu, logis, dan sesuai kaidah.', FALSE, 0, 10, 10, 100, FALSE, 'context_cloze', 7),
+  ('tebak_paragraf', 'Tebak Makna dalam Paragraf', 'Tafsirkan arti kata yang disorot berdasarkan konteks paragraf bacaan utuh.', 'Baca paragraf singkat dengan saksama, amati kata yang disorot, lalu pilih makna kontekstual yang paling akurat.', FALSE, 0, 10, 10, 100, FALSE, 'paragraph_highlight', 8)
 ON CONFLICT (game_type) DO UPDATE SET
   title = EXCLUDED.title,
   subtitle = EXCLUDED.subtitle,
@@ -333,7 +384,10 @@ ON CONFLICT (game_type) DO UPDATE SET
   has_timer = EXCLUDED.has_timer,
   timer_seconds = EXCLUDED.timer_seconds,
   questions_per_session = EXCLUDED.questions_per_session,
+  points_per_correct = EXCLUDED.points_per_correct,
+  max_score = EXCLUDED.max_score,
   supports_difficulty = EXCLUDED.supports_difficulty,
+  gameplay_mode = EXCLUDED.gameplay_mode,
   display_order = EXCLUDED.display_order,
   updated_at = NOW();
 
@@ -467,18 +521,23 @@ CREATE TABLE IF NOT EXISTS public.game_results (
   total_questions INTEGER NOT NULL CHECK (total_questions > 0),
   xp_earned INTEGER NOT NULL DEFAULT 0 CHECK (xp_earned >= 0),
   duration_seconds INTEGER NOT NULL DEFAULT 0,
+  summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.game_results
+  ADD COLUMN IF NOT EXISTS summary_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
 CREATE INDEX IF NOT EXISTS idx_game_results_user_created
   ON public.game_results(user_id, created_at DESC);
 
 -- ============================================================================
--- 6. FAVORIT, RIWAYAT, PROGRES, LENCANA, AI, USULAN, & PENGATURAN
+-- 6. FAVORIT (BERBASIS SNAPSHOT ONLINE), RIWAYAT, PROGRES, LENCANA, AI & PENGATURAN
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.user_favorites (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  word_id UUID REFERENCES public.words(id) ON DELETE CASCADE,
+  word_id UUID,
   word_slug TEXT,
   word_text TEXT,
   part_of_speech TEXT NOT NULL DEFAULT '',
@@ -558,37 +617,6 @@ CREATE TABLE IF NOT EXISTS public.ai_conversations (
 CREATE INDEX IF NOT EXISTS idx_ai_conversations_user
   ON public.ai_conversations(user_id, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS public.word_suggestions (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  suggested_word TEXT NOT NULL,
-  part_of_speech TEXT NOT NULL DEFAULT 'Nomina (n)',
-  proposed_meaning TEXT NOT NULL,
-  example_sentence TEXT,
-  submitted_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
-  source_type TEXT NOT NULL DEFAULT 'community',
-  status TEXT NOT NULL DEFAULT 'pending_review',
-  verification_status TEXT NOT NULL DEFAULT 'pending_review',
-  admin_notes TEXT,
-  reviewed_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
-  reviewed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-ALTER TABLE public.word_suggestions
-  ADD COLUMN IF NOT EXISTS part_of_speech TEXT NOT NULL DEFAULT 'Nomina (n)',
-  ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'community',
-  ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'pending_review',
-  ADD COLUMN IF NOT EXISTS admin_notes TEXT,
-  ADD COLUMN IF NOT EXISTS reviewed_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
-  ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-
-DROP TRIGGER IF EXISTS trg_word_suggestions_updated_at ON public.word_suggestions;
-CREATE TRIGGER trg_word_suggestions_updated_at
-  BEFORE UPDATE ON public.word_suggestions
-  FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
-
 CREATE TABLE IF NOT EXISTS public.app_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,
@@ -596,21 +624,18 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS public.external_dictionary_cache (
-  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-  provider_name TEXT NOT NULL,
-  word_slug TEXT NOT NULL,
-  source_url TEXT NOT NULL,
-  retrieved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  expires_at TIMESTAMPTZ NOT NULL,
-  cache_status TEXT NOT NULL CHECK (cache_status IN ('hit', 'not_found', 'expired', 'error')),
-  license_permission TEXT NOT NULL DEFAULT 'lookup_only' CHECK (license_permission IN ('lookup_only', 'permitted_import')),
-  UNIQUE (provider_name, word_slug)
-);
-CREATE INDEX IF NOT EXISTS idx_external_cache_lookup
-  ON public.external_dictionary_cache(provider_name, word_slug);
-CREATE INDEX IF NOT EXISTS idx_external_cache_expires
-  ON public.external_dictionary_cache(expires_at);
+-- Pengamanan opsional word_suggestions HANYA jika tabel lama sudah ada (fitur usulan dinonaktifkan)
+DO $$
+BEGIN
+  IF to_regclass('public.word_suggestions') IS NOT NULL THEN
+    EXECUTE 'ALTER TABLE public.word_suggestions ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Authenticated users can submit word suggestions" ON public.word_suggestions';
+    EXECUTE 'DROP POLICY IF EXISTS "Admin manage word suggestions" ON public.word_suggestions';
+    EXECUTE 'CREATE POLICY "Admin manage word suggestions" ON public.word_suggestions FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin())';
+    EXECUTE 'REVOKE ALL ON public.word_suggestions FROM anon';
+    EXECUTE 'GRANT ALL ON public.word_suggestions TO service_role';
+  END IF;
+END $$;
 
 -- ============================================================================
 -- 7. BANK KOSAKATA & UNGKAPAN (SINONIM, ANTONIM, PERIBAHASA, IDIOM)
@@ -698,16 +723,11 @@ CREATE TRIGGER trg_vocab_progress_updated_at
   FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
 
 -- ============================================================================
--- 8. ROW LEVEL SECURITY (RLS) SEMUA TABEL
+-- 8. ROW LEVEL SECURITY (RLS) & HAK AKSES PERAN
 -- ============================================================================
 ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.word_categories ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.words ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.word_definitions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.word_relations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.word_examples ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.word_etymologies ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.daily_words ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.external_dictionary_cache ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.learning_contents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.game_categories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.game_settings ENABLE ROW LEVEL SECURITY;
@@ -720,9 +740,7 @@ ALTER TABLE public.user_favorites ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_learning_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_search_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ai_conversations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.word_suggestions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.app_settings ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.external_dictionary_cache ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vocabulary_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vocabulary_relations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vocabulary_favorites ENABLE ROW LEVEL SECURITY;
@@ -740,44 +758,6 @@ DROP POLICY IF EXISTS "Public read categories" ON public.word_categories;
 CREATE POLICY "Public read categories" ON public.word_categories FOR SELECT USING (TRUE);
 DROP POLICY IF EXISTS "Admin write categories" ON public.word_categories;
 CREATE POLICY "Admin write categories" ON public.word_categories FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read published words" ON public.words;
-CREATE POLICY "Public read published words" ON public.words FOR SELECT USING (verification_status IN ('verified', 'published') OR public.is_admin());
-DROP POLICY IF EXISTS "Admin manage words" ON public.words;
-CREATE POLICY "Admin manage words" ON public.words FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read definitions of published words" ON public.word_definitions;
-CREATE POLICY "Public read definitions of published words" ON public.word_definitions FOR SELECT USING (
-  EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN ('verified', 'published')) OR public.is_admin()
-);
-DROP POLICY IF EXISTS "Admin manage definitions" ON public.word_definitions;
-CREATE POLICY "Admin manage definitions" ON public.word_definitions FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read relations of published words" ON public.word_relations;
-CREATE POLICY "Public read relations of published words" ON public.word_relations FOR SELECT USING (
-  EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN ('verified', 'published')) OR public.is_admin()
-);
-DROP POLICY IF EXISTS "Admin manage relations" ON public.word_relations;
-CREATE POLICY "Admin manage relations" ON public.word_relations FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read examples of published words" ON public.word_examples;
-CREATE POLICY "Public read examples of published words" ON public.word_examples FOR SELECT USING (
-  EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN ('verified', 'published')) OR public.is_admin()
-);
-DROP POLICY IF EXISTS "Admin manage examples" ON public.word_examples;
-CREATE POLICY "Admin manage examples" ON public.word_examples FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read etymologies of published words" ON public.word_etymologies;
-CREATE POLICY "Public read etymologies of published words" ON public.word_etymologies FOR SELECT USING (
-  EXISTS (SELECT 1 FROM public.words w WHERE w.id = word_id AND w.verification_status IN ('verified', 'published')) OR public.is_admin()
-);
-DROP POLICY IF EXISTS "Admin manage etymologies" ON public.word_etymologies;
-CREATE POLICY "Admin manage etymologies" ON public.word_etymologies FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
-
-DROP POLICY IF EXISTS "Public read daily words" ON public.daily_words;
-CREATE POLICY "Public read daily words" ON public.daily_words FOR SELECT USING (TRUE);
-DROP POLICY IF EXISTS "Admin manage daily words" ON public.daily_words;
-CREATE POLICY "Admin manage daily words" ON public.daily_words FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
 
 DROP POLICY IF EXISTS "Public read published learning" ON public.learning_contents;
 CREATE POLICY "Public read published learning" ON public.learning_contents FOR SELECT USING (is_published = TRUE OR public.is_admin());
@@ -824,11 +804,18 @@ BEGIN
     EXECUTE 'DROP POLICY IF EXISTS "Users read own user_achievement" ON public.user_achievement';
     EXECUTE 'CREATE POLICY "Users read own user_achievement" ON public.user_achievement FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
     EXECUTE 'CREATE INDEX IF NOT EXISTS idx_user_achievement_user ON public.user_achievement(user_id, awarded_at DESC)';
+    EXECUTE 'REVOKE ALL ON public.user_achievement FROM anon';
+    EXECUTE 'GRANT SELECT ON public.user_achievement TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_achievement TO service_role';
   END IF;
   IF to_regclass('public.user_achievements') IS NOT NULL THEN
     EXECUTE 'ALTER TABLE public.user_achievements ENABLE ROW LEVEL SECURITY';
+    EXECUTE 'DROP POLICY IF EXISTS "Users read own user_achievements" ON public.user_achievements';
     EXECUTE 'DROP POLICY IF EXISTS "Users read own achievements" ON public.user_achievements';
     EXECUTE 'CREATE POLICY "Users read own achievements" ON public.user_achievements FOR SELECT USING (auth.uid() = user_id OR public.is_admin())';
+    EXECUTE 'REVOKE ALL ON public.user_achievements FROM anon';
+    EXECUTE 'GRANT SELECT ON public.user_achievements TO authenticated';
+    EXECUTE 'GRANT ALL ON public.user_achievements TO service_role';
   END IF;
 END $$;
 
@@ -836,11 +823,6 @@ DROP POLICY IF EXISTS "Users read own AI conversations" ON public.ai_conversatio
 CREATE POLICY "Users read own AI conversations" ON public.ai_conversations FOR SELECT USING (auth.uid() = user_id OR public.is_admin());
 DROP POLICY IF EXISTS "Users manage own AI conversations" ON public.ai_conversations;
 CREATE POLICY "Users manage own AI conversations" ON public.ai_conversations FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
-
-DROP POLICY IF EXISTS "Authenticated users can submit word suggestions" ON public.word_suggestions;
-CREATE POLICY "Authenticated users can submit word suggestions" ON public.word_suggestions FOR INSERT WITH CHECK (auth.uid() = submitted_by OR submitted_by IS NULL);
-DROP POLICY IF EXISTS "Admin manage word suggestions" ON public.word_suggestions;
-CREATE POLICY "Admin manage word suggestions" ON public.word_suggestions FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
 
 DROP POLICY IF EXISTS "Public read non-secret app settings" ON public.app_settings;
 CREATE POLICY "Public read non-secret app settings" ON public.app_settings FOR SELECT USING (key NOT LIKE 'secret_%');
@@ -869,12 +851,47 @@ CREATE POLICY "Users manage own vocabulary favorites" ON public.vocabulary_favor
 DROP POLICY IF EXISTS "Users manage own vocabulary progress" ON public.vocabulary_learning_progress;
 CREATE POLICY "Users manage own vocabulary progress" ON public.vocabulary_learning_progress FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
+-- Matriks hak akses peran eksplisit (least privilege untuk anon & authenticated)
+REVOKE ALL ON public.user_profiles FROM anon;
+REVOKE ALL ON public.game_questions FROM anon;
+REVOKE ALL ON public.game_question_options FROM anon;
+REVOKE ALL ON public.game_sessions FROM anon;
+REVOKE ALL ON public.game_answers FROM anon;
+REVOKE ALL ON public.game_results FROM anon;
+REVOKE ALL ON public.user_favorites FROM anon;
+REVOKE ALL ON public.user_learning_progress FROM anon;
+REVOKE ALL ON public.user_search_history FROM anon;
+REVOKE ALL ON public.ai_conversations FROM anon;
+REVOKE ALL ON public.vocabulary_favorites FROM anon;
+REVOKE ALL ON public.vocabulary_learning_progress FROM anon;
+
+GRANT SELECT ON public.word_categories, public.learning_contents, public.game_categories,
+  public.game_settings, public.app_settings, public.external_dictionary_cache,
+  public.vocabulary_entries, public.vocabulary_relations TO anon, authenticated;
+
+GRANT SELECT, UPDATE ON public.user_profiles TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_favorites, public.user_learning_progress,
+  public.user_search_history, public.ai_conversations, public.vocabulary_favorites,
+  public.vocabulary_learning_progress TO authenticated;
+GRANT SELECT ON public.game_sessions, public.game_answers, public.game_results TO authenticated;
+
+GRANT ALL ON public.user_profiles, public.word_categories, public.external_dictionary_cache,
+  public.learning_contents, public.game_categories, public.game_settings, public.game_questions,
+  public.game_question_options, public.game_sessions, public.game_answers, public.game_results,
+  public.user_favorites, public.user_learning_progress, public.user_search_history,
+  public.ai_conversations, public.app_settings, public.vocabulary_entries,
+  public.vocabulary_relations, public.vocabulary_favorites, public.vocabulary_learning_progress
+  TO service_role;
+
 -- ============================================================================
 -- 9. STORAGE BUCKETS (avatars & game-images)
 -- ============================================================================
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES ('avatars', 'avatars', TRUE, 2097152, ARRAY['image/jpeg', 'image/png', 'image/webp'])
-ON CONFLICT (id) DO NOTHING;
+ON CONFLICT (id) DO UPDATE SET
+  public = TRUE,
+  file_size_limit = 2097152,
+  allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp'];
 
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES ('game-images', 'game-images', TRUE, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'])
@@ -886,13 +903,33 @@ ON CONFLICT (id) DO UPDATE SET
 DROP POLICY IF EXISTS "Public read avatars bucket" ON storage.objects;
 CREATE POLICY "Public read avatars bucket" ON storage.objects FOR SELECT USING (bucket_id = 'avatars');
 DROP POLICY IF EXISTS "Users upload own avatar" ON storage.objects;
-CREATE POLICY "Users upload own avatar" ON storage.objects FOR INSERT WITH CHECK (bucket_id = 'avatars' AND auth.uid()::text = (storage.foldername(name))[1]);
+CREATE POLICY "Users upload own avatar" ON storage.objects FOR INSERT WITH CHECK (
+  bucket_id = 'avatars'
+  AND auth.role() = 'authenticated'
+  AND auth.uid()::text = (storage.foldername(name))[1]
+);
 DROP POLICY IF EXISTS "Users update own avatar" ON storage.objects;
-CREATE POLICY "Users update own avatar" ON storage.objects FOR UPDATE USING (bucket_id = 'avatars' AND auth.uid()::text = (storage.foldername(name))[1]);
+CREATE POLICY "Users update own avatar" ON storage.objects FOR UPDATE
+  USING (
+    bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
+    AND auth.uid()::text = (storage.foldername(name))[1]
+  )
+  WITH CHECK (
+    bucket_id = 'avatars'
+    AND auth.role() = 'authenticated'
+    AND auth.uid()::text = (storage.foldername(name))[1]
+  );
 DROP POLICY IF EXISTS "Users delete own avatar" ON storage.objects;
-CREATE POLICY "Users delete own avatar" ON storage.objects FOR DELETE USING (bucket_id = 'avatars' AND auth.uid()::text = (storage.foldername(name))[1]);
+CREATE POLICY "Users delete own avatar" ON storage.objects FOR DELETE USING (
+  bucket_id = 'avatars'
+  AND auth.role() = 'authenticated'
+  AND auth.uid()::text = (storage.foldername(name))[1]
+);
 
 DROP POLICY IF EXISTS "Public read game images" ON storage.objects;
 CREATE POLICY "Public read game images" ON storage.objects FOR SELECT USING (bucket_id = 'game-images');
 DROP POLICY IF EXISTS "Admin manage game images" ON storage.objects;
-CREATE POLICY "Admin manage game images" ON storage.objects FOR ALL USING (bucket_id = 'game-images' AND public.is_admin()) WITH CHECK (bucket_id = 'game-images' AND public.is_admin());
+CREATE POLICY "Admin manage game images" ON storage.objects FOR ALL
+  USING (bucket_id = 'game-images' AND public.is_admin())
+  WITH CHECK (bucket_id = 'game-images' AND public.is_admin());
